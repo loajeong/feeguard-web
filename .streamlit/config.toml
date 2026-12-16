@@ -1,0 +1,12 @@
+# FeeGuard 웹 화면 설정 (streamlit run webapp/app.py)
+[server]
+# 업로드 1회 최대 크기(MB). 파일당 5MB·방문자당 20MB 검사는 webapp/core.py가 따로 한다.
+maxUploadSize = 10
+
+[client]
+# 오류가 나도 서버 경로가 담긴 상세 내용을 화면에 보이지 않는다(종류만).
+showErrorDetails = "type"
+toolbarMode = "minimal"
+
+[browser]
+gatherUsageStats = false
