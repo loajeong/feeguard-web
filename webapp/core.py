@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
@@ -21,6 +22,7 @@ import tempfile
 import threading
 import time
 import uuid
+import zipfile
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -30,7 +32,8 @@ if str(ROOT) not in sys.path:
 
 from feeguard import agent, runner                      # noqa: E402
 from feeguard.agent import review_period_problems       # noqa: E402
-from feeguard.synth import LP_NAME, _pdf, generate      # noqa: E402
+from feeguard.docs import read_document                  # noqa: E402
+from feeguard.synth import LP_NAME, _pdf, generate, write_mfn_evidence   # noqa: E402
 from feeguard.terms import FIELD_KO                      # noqa: E402
 
 DEFAULT_BASE = Path(tempfile.gettempdir()) / "feeguard_web"
@@ -59,6 +62,16 @@ CASE_ORDER = ["scene1", "scene2", "scene3", "f07"]
 _HEX32 = re.compile(r"^[0-9a-f]{32}$")
 _HEX12 = re.compile(r"^[0-9a-f]{12}$")
 _seed_lock = threading.Lock()
+_example_lock = threading.Lock()
+
+# 업로드 검사 기준
+UPLOAD_FOLDER = "upload"        # 업로드 작업의 입력 폴더 이름(펀드 ID와 무관하게 고정 → 펀드 이름으로 다른 폴더에 접근할 수 없음)
+UPLOAD_KINDS = {"documents": ("계약 문서", 10), "statements": ("분기 보고서", 12), "evidence": ("MFN 근거 자료", 5)}
+MAX_FILE_BYTES = 5 * 1024 * 1024
+MAX_SPACE_BYTES = 20 * 1024 * 1024
+MAX_NAME_LEN = 80
+_NAME_OK = re.compile(r"^[\w\- ().]+$")          # 글자(한글 포함)·숫자·_·-·공백·괄호·점
+_FUND_ID_OK = re.compile(r"^[A-Za-z0-9_\-]{1,20}$")
 
 
 class WebError(Exception):
@@ -213,8 +226,12 @@ def new_job(base, sid, case: str | None = None) -> str:
     _forget_runs(d)                                     # 이전 작업의 실행 자료는 더 쓰지 않는다
     jd = d / "jobs" / jid
     (jd / "fund").mkdir(parents=True)
-    job = {"id": jid, "case": case, "fund_id": None, "investor": None, "period": None, "amendments": None,
-           "runs": [], "current": None, "tokens": [], "created": time.time()}
+    job = {"id": jid, "case": case, "fund_id": None, "folder": None, "investor": None, "period": None, "amendments": None,
+           "runs": [], "current": None, "tokens": [], "inputs_changed": False, "created": time.time()}
+    if case is None:                                    # 업로드 작업: 고정 이름 폴더에 받는다
+        job["folder"] = UPLOAD_FOLDER
+        for sub in UPLOAD_KINDS:
+            (jd / "fund" / UPLOAD_FOLDER / sub).mkdir(parents=True)
     if case:
         c = CASES[case]
         dst = jd / "fund" / c["fund"]
@@ -239,13 +256,36 @@ def job_dir(base, sid, jid) -> Path:
     return d / "jobs" / jid
 
 
+def new_job_from(base, sid, src_jid) -> str:
+    """'입력 고쳐 새 작업으로 시작': 올린 파일을 다시 올리지 않고 새 작업 폴더로 복사한다(실행 기록·승인 기록은 복사하지 않음).
+    업로드 작업에서만 쓴다(준비된 사례는 투자자·기간이 고정이라 [이 사례로 새로 시작]을 쓴다)."""
+    src = job_dir(base, sid, src_jid)
+    sj = _read_json(src / "job.json") or {}
+    if sj.get("case") is not None:
+        raise WebError("준비된 사례는 투자자·의뢰 기간이 고정입니다. [이 사례로 새로 시작]을 눌러 주세요.")
+    jid = new_job(base, sid, None)
+    jd = job_dir(base, sid, jid)
+    shutil.rmtree(jd / "fund" / UPLOAD_FOLDER)
+    shutil.copytree(src / "fund" / UPLOAD_FOLDER, jd / "fund" / UPLOAD_FOLDER)
+    # 복사한 파일도 방문자 전체 용량에 센다(복사본을 빼서 용량을 되돌려 받는 일이 없게)
+    copied = sum(p.stat().st_size for p in (jd / "fund" / UPLOAD_FOLDER).rglob("*") if p.is_file())
+    sd = space_dir(base, sid)
+    sp = _read_json(sd / "space.json", {}) or {}
+    sp["uploaded_bytes"] = int(sp.get("uploaded_bytes") or 0) + copied
+    _write_json(sd / "space.json", sp)
+    job = _read_json(jd / "job.json")
+    job.update(fund_id=sj.get("fund_id"), investor=sj.get("investor"), period=sj.get("period"), amendments=sj.get("amendments"))
+    _write_json(jd / "job.json", job)
+    return jid
+
+
 def _fund_dir(jd: Path, job: dict) -> Path:
-    return jd / "fund" / job["fund_id"]
+    return jd / "fund" / (job.get("folder") or job["fund_id"])
 
 
 def list_evidence(jd: Path, job: dict) -> list[str]:
     """이 작업 폴더에 올린 MFN 근거 파일 이름(다른 작업·다른 방문자의 파일은 보이지 않음)."""
-    if not job.get("fund_id"):
+    if not (job.get("folder") or job.get("fund_id")):
         return []
     ev = _fund_dir(jd, job) / "evidence"
     return sorted(p.name for p in ev.glob("*") if p.is_file() and p.suffix.lower() in (".pdf", ".txt")) if ev.is_dir() else []
@@ -357,6 +397,7 @@ def _record(jd: Path, job: dict, st: dict, pend) -> str:
         if rid not in job["runs"]:
             job["runs"].append(rid)
         job["current"] = rid
+    job["inputs_changed"] = False                       # 이 결과는 지금 폴더의 자료로 검사한 것
     _write_json(jd / "result.json", {"state": st, "pending": pend, "saved": time.time()})
     return _status_message(st, pend)
 
@@ -375,13 +416,31 @@ def _act_start(base, jd, job, investor=None, period_from=None, period_to=None, a
         inv, period = job["investor"], list(job["period"])
     else:
         inv, period = clean_investor(investor), clean_period(period_from, period_to)
-        if not job.get("fund_id"):
-            raise WebError("계약 문서와 분기 보고서를 먼저 올려 주세요.")
+        fd = _fund_dir(jd, job)
+        if not agent.input_files(fd, "documents") or not agent.input_files(fd, "statements"):
+            raise WebError("계약 문서와 분기 보고서를 먼저 올려 주세요(둘 다 1개 이상).")
+        job["fund_id"] = job.get("fund_id") or detect_fund_id(fd)
     amend = " ".join(str(amendments or "").split())[:500] or None
-    job.update(investor=inv, period=period, amendments=amend)
+    job.update(investor=inv, period=period, amendments=amend, run_fund_id=job["fund_id"])   # 실행할 때의 펀드 ID를 남긴다
     rid, st, pend = runner.start(job["fund_id"], _fund_dir(jd, job), mode="interactive", investor=inv,
                                  review_period=tuple(period), amendments_check=amend, **_paths(jd))
     return _record(jd, job, st, pend)
+
+
+def fund_changed(job) -> bool:
+    """실행 뒤 계약서를 올리거나 빼서 펀드 ID가 바뀌었는지(예: UPLOAD → F07). 바뀌면 같은 작업으로 이어서 검사할 수 없다
+    (엔진은 펀드 ID로 최신 실행을 찾는다)."""
+    return bool(job.get("runs")) and bool(job.get("run_fund_id")) and job.get("fund_id") != job["run_fund_id"]
+
+
+def fund_changed_message(job) -> str:
+    return (f"실행 뒤 계약서가 바뀌어 펀드 ID가 {job.get('run_fund_id')}에서 {job.get('fund_id')}(으)로 바뀌었습니다. "
+            "이 작업으로는 이어서 검사할 수 없습니다 → [같은 파일로 새 작업 시작]을 눌러 주세요.")
+
+
+def _check_fund_same(job):
+    if fund_changed(job):
+        raise WebError(fund_changed_message(job))
 
 
 def _check_run_id(job, run_id):
@@ -446,6 +505,7 @@ def _act_decide(base, jd, job, run_id=None, decision=None):
     last = _read_json(jd / "result.json") or {}
     if not last.get("pending"):
         raise WebError("지금은 승인 대기 중인 요청이 없습니다.")
+    _check_fund_same(job)
     dec = build_decision(jd, job, decision)
     st, pend = runner.resume(run_id, dec, _paths(jd)["db_path"])
     if str(st.get("stop_reason") or "").startswith("승인 거부"):
@@ -465,6 +525,7 @@ def _act_recheck(base, jd, job):
     status = st0.get("status")
     if status == "done":
         raise WebError("이미 완료된 결과입니다. 다시 하려면 [새로 시작]을 눌러 주세요.")
+    _check_fund_same(job)                                # 펀드 ID가 바뀌었으면 엔진을 부르지 않는다
     if status == "awaiting_documents":
         rid, st, pend = runner.recheck(job["fund_id"], investor=job["investor"], db_path=_paths(jd)["db_path"])
     else:
@@ -483,10 +544,217 @@ def _act_add_q4(base, jd, job):
     src = list((seed_funds(base) / job["fund_id"] / "statements").glob("2026Q4.*"))
     for p in src:
         shutil.copy2(p, dst / p.name)
+    job["inputs_changed"] = True
     return "2026Q4 분기 보고서를 넣었습니다. [자료 추가 후 다시 검사]를 눌러 주세요."
 
 
-_ACTIONS = {"start": _act_start, "decide": _act_decide, "recheck": _act_recheck, "add_q4": _act_add_q4}
+# ============================================================ 업로드
+def detect_fund_id(fund_dir: Path) -> str:
+    """계약서(LPA) 머리말에서 읽은 펀드 식별자(엔진의 읽기 함수를 그대로 씀). 영문·숫자·-·_ 20자 이내가 아니면 'UPLOAD'.
+    방문자가 펀드 ID를 직접 입력하지 않는다. 폴더 이름에는 쓰지 않는다(입력 폴더는 항상 'upload')."""
+    docs = {}
+    for p in agent.input_files(fund_dir, "documents"):
+        try:
+            d = read_document(p)
+        except Exception:
+            continue
+        docs[d.doc_id] = d
+    ref = agent._fund_reference(docs)
+    return ref if ref and _FUND_ID_OK.match(ref) else "UPLOAD"
+
+
+def upload_name_problem(name) -> str | None:
+    """파일 이름 검사. 문제가 없으면 None."""
+    if not isinstance(name, str) or not name.strip():
+        return "파일 이름이 없음"
+    if any(ord(c) < 32 or ord(c) == 127 for c in name):
+        return "이름에 제어 문자가 있음"
+    if any(c in name for c in "/\\:"):
+        return "이름에 경로 문자(/ \\ :)가 있음"
+    if ".." in name:
+        return "이름에 '..'이 있음"
+    if name.startswith("."):
+        return "이름이 점(.)으로 시작함"
+    if len(name) > MAX_NAME_LEN:
+        return f"이름이 {MAX_NAME_LEN}자를 넘음"
+    if not _NAME_OK.match(name):
+        return "이름에 쓸 수 없는 글자가 있음(글자·숫자·공백·_ - ( ) . 만 가능)"
+    if Path(name).suffix.lower() not in (".pdf", ".txt"):
+        return "PDF 또는 TXT 파일만 받음"
+    return None
+
+
+def _content_problem(name: str, data: bytes, tmp: Path) -> str | None:
+    """내용 검사: 빈 파일, 크기, PDF 형식(앞 5바이트 + 실제로 읽어 봄), TXT 글자 코드(UTF-8)."""
+    if not data:
+        return "빈 파일"
+    if len(data) > MAX_FILE_BYTES:
+        return f"파일이 {MAX_FILE_BYTES // (1024 * 1024)}MB를 넘음"
+    if Path(name).suffix.lower() == ".pdf":
+        if not data.startswith(b"%PDF-"):
+            return "이름은 .pdf인데 내용이 PDF 형식이 아님"
+        tmp.write_bytes(data)
+        try:
+            read_document(tmp)                      # 엔진과 같은 판독 함수로 한 번 읽어 본다
+        except Exception:
+            return "PDF를 읽을 수 없음(파일이 깨졌을 수 있음) → 다시 저장해 올려 주세요"
+        return None
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return "TXT 글자 코드가 UTF-8이 아님 → 메모장 등에서 UTF-8로 다시 저장해 올려 주세요"
+    return None
+
+
+def _act_upload(base, jd, job, kind=None, files=None):
+    """파일 올리기. 파일마다 검사하고 통과한 것만 저장한다. 받지 않은 파일은 이름과 이유를 알린다."""
+    if job.get("case") is not None:
+        raise WebError("준비된 사례에는 파일을 올릴 수 없습니다. [업로드한 문서로 새 작업]을 눌러 주세요.")
+    if kind not in UPLOAD_KINDS:
+        raise WebError("올릴 자료 종류를 골라 주세요.")
+    last = _read_json(jd / "result.json") or {}
+    if (last.get("state") or {}).get("status") in ("done", "rejected") and not last.get("pending"):
+        raise WebError("이미 끝난 작업입니다. 자료를 바꾸려면 [같은 파일로 새 작업 시작]이나 [업로드한 문서로 새 작업]을 눌러 주세요.")
+    label, limit = UPLOAD_KINDS[kind]
+    folder = (_fund_dir(jd, job) / kind)
+    folder.mkdir(parents=True, exist_ok=True)
+    space = jd.parent.parent
+    sp = _read_json(space / "space.json", {}) or {}
+    used = int(sp.get("uploaded_bytes") or 0)
+    have = {p.name.lower(): p.name for p in folder.glob("*") if p.is_file()}
+    stems = {Path(n).stem.lower(): n for n in have.values()}
+    ok, bad = [], []
+    tmp = jd / f".check_{uuid.uuid4().hex[:8]}.pdf"
+    try:
+        for item in files or []:
+            try:
+                name, data = item
+                data = bytes(data)
+            except (TypeError, ValueError):
+                bad.append(("(알 수 없음)", "파일을 읽지 못함"))
+                continue
+            why = upload_name_problem(name)
+            if not why and name.lower() in have:
+                why = "같은 이름의 파일이 이미 있음"
+            if not why and Path(name).stem.lower() in stems:
+                why = (f"확장자만 다른 같은 이름의 파일({stems[Path(name).stem.lower()]})이 이미 있음 — "
+                       "엔진은 같은 이름이면 PDF만 읽고 TXT를 무시하므로 하나만 올려 주세요")
+            if not why and len(have) >= limit:
+                why = f"{label}는 {limit}개까지 올릴 수 있음"
+            if not why and used + len(data or b"") > MAX_SPACE_BYTES:
+                why = f"방문자당 전체 {MAX_SPACE_BYTES // (1024 * 1024)}MB를 넘음"
+            if not why:
+                why = _content_problem(name, data, tmp)
+            if why:
+                bad.append((name if isinstance(name, str) else "(알 수 없음)", why))
+                continue
+            dst = folder / name
+            if dst.resolve().parent != folder.resolve():          # 저장 위치가 이 작업 폴더 안인지 다시 확인
+                bad.append((name, "저장 위치가 올바르지 않음"))
+                continue
+            dst.write_bytes(data)
+            have[name.lower()] = name
+            stems[Path(name).stem.lower()] = name
+            used += len(data)
+            ok.append(name)
+    finally:
+        tmp.unlink(missing_ok=True)
+        sp["uploaded_bytes"] = used
+        _write_json(space / "space.json", sp)
+    if ok:
+        job["inputs_changed"] = bool(job["runs"])
+        if kind == "documents":
+            job["fund_id"] = detect_fund_id(_fund_dir(jd, job))
+    msg = (f"{label} 올림: " + ", ".join(ok)) if ok else ""
+    if ok and fund_changed(job):
+        msg += ". " + fund_changed_message(job)
+    if bad:
+        raise WebError(((msg + " / ") if msg else "") + "받지 않은 파일: " + "; ".join(f"{n} — {w}" for n, w in bad))
+    if not ok:
+        raise WebError("올릴 파일을 골라 주세요.")
+    return msg
+
+
+def _act_remove(base, jd, job, kind=None, name=None):
+    """올린 파일 하나 빼기. 이 작업 폴더의 목록에 있는 이름만 받는다(경로·다른 작업의 파일은 뺄 수 없음).
+    실행 중에는 작업 잠금이 막고, 끝난 작업(완료·반려)에서는 막는다."""
+    if job.get("case") is not None:
+        raise WebError("준비된 사례의 파일은 뺄 수 없습니다.")
+    if kind not in UPLOAD_KINDS:
+        raise WebError("뺄 자료 종류가 올바르지 않습니다.")
+    last = _read_json(jd / "result.json") or {}
+    if (last.get("state") or {}).get("status") in ("done", "rejected") and not last.get("pending"):
+        raise WebError("이미 끝난 작업(완료·반려)의 파일은 뺄 수 없습니다. [같은 파일로 새 작업 시작]이나 [업로드한 문서로 새 작업]을 눌러 주세요.")
+    label = UPLOAD_KINDS[kind][0]
+    names = list_uploads(jd, job).get(kind) or []
+    if not isinstance(name, str) or name not in names:            # 목록에 있는 이름과 정확히 같을 때만
+        raise WebError(f"이 작업에 올린 {label} 목록에 없는 파일입니다.")
+    p = _fund_dir(jd, job) / kind / name
+    size = p.stat().st_size
+    p.unlink()
+    space = jd.parent.parent
+    sp = _read_json(space / "space.json", {}) or {}
+    sp["uploaded_bytes"] = max(0, int(sp.get("uploaded_bytes") or 0) - size)
+    _write_json(space / "space.json", sp)
+    if kind == "documents":
+        job["fund_id"] = detect_fund_id(_fund_dir(jd, job))
+    job["inputs_changed"] = bool(job["runs"])
+    if fund_changed(job):
+        return f"{label} 뺌: {name}. " + fund_changed_message(job)
+    return f"{label} 뺌: {name}." + (" 자료가 바뀌었습니다 → [자료 추가 후 다시 검사]를 눌러 주세요." if job["runs"] else "")
+
+
+def list_uploads(jd: Path, job: dict) -> dict:
+    if not job.get("folder"):
+        return {}
+    fd = _fund_dir(jd, job)
+    return {k: sorted(p.name for p in (fd / k).glob("*") if p.is_file()) if (fd / k).is_dir() else [] for k in UPLOAD_KINDS}
+
+
+def evidence_texts(jd: Path, job: dict) -> dict:
+    """MFN 근거 파일의 글(승인자가 원문 인용을 고를 수 있게 화면에 보여 줌)."""
+    out = {}
+    for name in list_evidence(jd, job):
+        try:
+            out[name] = read_document(_fund_dir(jd, job) / "evidence" / name).text
+        except Exception:
+            out[name] = "(읽을 수 없음)"
+    return out
+
+
+# ============================================================ 합성 예시 문서 내려받기(PDF만)
+EXAMPLES = {"F07": "F07 묶음(계약 문서·분기 보고서)", "F16": "F16 묶음(계약 문서·분기 보고서 + MFN 미행사 확인서 2027-01-15자, 2026년 전체)"}
+
+
+def example_zip(base, which: str) -> bytes:
+    """합성 예시 묶음(ZIP). 처음 부를 때 서버 임시 폴더에 만들고 이후 그대로 쓴다. 실제 계약서가 아님."""
+    if which not in EXAMPLES:
+        raise WebError("알 수 없는 예시입니다.")
+    d = Path(base) / "_examples"
+    p = d / f"{which}.zip"
+    with _example_lock:
+        if not p.is_file():
+            src = seed_funds(base) / which
+            if which == "F16":
+                work = d / "F16_work" / "F16"
+                shutil.rmtree(work.parent, ignore_errors=True)
+                shutil.copytree(src, work)
+                write_mfn_evidence(work, date="2027-01-15", period=ANNUAL)
+                src = work
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+                for sub in ("documents", "statements", "evidence"):
+                    for f in sorted((src / sub).glob("*.pdf")) if (src / sub).is_dir() else []:
+                        z.write(f, f"{which}/{sub}/{f.name}")
+            d.mkdir(parents=True, exist_ok=True)
+            tmp = d / f".{which}.{uuid.uuid4().hex[:8]}.tmp"
+            tmp.write_bytes(buf.getvalue())
+            os.replace(tmp, p)
+    return p.read_bytes()
+
+
+_ACTIONS = {"start": _act_start, "decide": _act_decide, "recheck": _act_recheck, "add_q4": _act_add_q4, "upload": _act_upload,
+            "remove": _act_remove}
 
 
 # ============================================================ 화면 문구 바꾸기
@@ -576,9 +844,17 @@ def diagnosis_lines(q: dict) -> list[str]:
     return []
 
 
-def _next_step(status, pend, case) -> str:
+CHANGED_LABEL = "자료 바뀜 · 다시 검사 전"
+CHANGED_NEXT = "[자료 추가 후 다시 검사]를 누르세요."
+CHANGED_BASIS = "이전 검사 뒤에 자료가 바뀌었습니다(올리거나 뺌). 바뀐 자료는 [자료 추가 후 다시 검사]를 눌러야 검사합니다."
+FUND_CHANGED_LABEL = "펀드 ID 바뀜 · 새 작업 필요"
+
+
+def _next_step(status, pend, case, changed=False) -> str:
     if pend:
         return "조건표와 근거 원문을 확인하고 승인·보류·반려 중 하나를 고르세요."
+    if changed:
+        return CHANGED_NEXT
     if status == "done":
         return ("내부 검토 메모와 영문 질의서 초안을 확인하세요. 질의서는 초안이며 이 도구는 발송하지 않습니다. "
                 "결과 발행 승인(내부 확정)은 이 화면에서 하지 않습니다.")
@@ -588,7 +864,9 @@ def _next_step(status, pend, case) -> str:
     if status == "needs_human":
         return "자료 요청서 초안을 확인하고, 자료를 보완해 [자료 추가 후 다시 검사]를 누르세요."
     if status == "stopped_input":
-        return "중단 이유를 확인하고 입력 문서를 고친 뒤 [자료 추가 후 다시 검사]를 누르세요."
+        return ("중단 이유를 확인하세요. 투자자·의뢰 기간을 잘못 넣었으면 [같은 파일로 새 작업 시작]에서 고치고, "
+                "문서가 문제면 고친 문서를 올린 뒤 [자료 추가 후 다시 검사]를 누르세요." if case is None
+                else "중단 이유를 확인하고 입력 문서를 고친 뒤 [자료 추가 후 다시 검사]를 누르세요.")
     if status == "rejected":
         return "반려된 결과입니다. 다시 하려면 [새로 시작]을 누르세요."
     return "상태를 확인한 뒤 [새로 시작]으로 다시 해 보세요."
@@ -634,18 +912,20 @@ def load_view(base, sid, jid) -> dict:
     st, pend = last.get("state") or {}, last.get("pending")
     status = st.get("status") if st else None
     case = job.get("case")
+    # 이전 검사 뒤 자료를 추가했고 아직 다시 검사하지 않음 → 지난 결과의 '자료 대기·필요한 자료' 안내를 보이지 않는다
+    changed = bool(job.get("inputs_changed")) and not pend and status in ("awaiting_documents", "needs_human", "stopped_input", "failed")
     v = {"job_id": jid, "case": case, "case_title": CASES[case]["title"] if case else "업로드한 문서",
          "case_about": CASES[case]["about"] if case else "", "fund_id": job.get("fund_id"), "investor": job.get("investor"),
          "period": job.get("period"), "amendments": job.get("amendments"), "running": _lock_active(jd / ".busy"),
          "has_run": bool(job.get("runs")), "run_id": job.get("current"), "status": "awaiting_approval" if pend else status,
-         "evidence_files": list_evidence(jd, job)}
-    v["status_label"] = status_label(status, pend)
-    v["next_step"] = _next_step(status, pend, case)
+         "evidence_files": list_evidence(jd, job), "uploads": list_uploads(jd, job), "inputs_changed": changed}
+    v["status_label"] = CHANGED_LABEL if changed else status_label(status, pend)
+    v["next_step"] = _next_step(status, pend, case, changed)
     if not st:
         return v
     rep = st.get("report") or {}
     v.update({
-        "stop_reason": clean_text(st.get("stop_reason"), jd),
+        "stop_reason": None if changed else clean_text(st.get("stop_reason"), jd),
         "events": _clean_obj([{k: e.get(k) for k in ("t", "stage", "tool", "msg", "level")} for e in st.get("events") or []], jd),
         "pending": _clean_obj({k: (pend or {}).get(k) for k in ("timeline", "issues", "errors", "excluded_documents", "previous_edits",
                                                                  "previous_approval", "review_scope", "notes", "revision")}, jd) if pend else None,
@@ -655,11 +935,21 @@ def load_view(base, sid, jid) -> dict:
                                                                   "n_reviewer_judgments", "scope_specified")} if rep else None,
         "review_md": clean_text(rep.get("review_md"), jd) if rep.get("review_md") else None,
         "letter_md": clean_text(rep.get("letter_md"), jd) if rep.get("letter_md") else None,
-        "data_request": clean_text(_published_file(st, "data_request.md"), jd) if _published_file(st, "data_request.md") else None,
-        "missing": _clean_obj((st.get("intake") or {}).get("missing") or [], jd),
+        "data_request": (clean_text(_published_file(st, "data_request.md"), jd)
+                         if _published_file(st, "data_request.md") and not changed else None),
+        "missing": [] if changed else _clean_obj((st.get("intake") or {}).get("missing") or [], jd),
         "can_add_q4": case == "scene3" and status == "awaiting_documents"
                       and not list((_fund_dir(jd, job) / "statements").glob("2026Q4.*")),
         "can_recheck": status in ("awaiting_documents", "needs_human", "stopped_input", "failed") and not pend,
+        "evidence_texts": _clean_obj(evidence_texts(jd, job), jd) if pend else {},
     })
-    v["explain"] = _clean_obj(_explain(st, pend, v["status_label"], v["next_step"]), jd)
+    if fund_changed(job):                               # 이어서 검사할 수 없음 → 새 작업 안내만
+        msg = fund_changed_message(job)
+        v.update(status_label=FUND_CHANGED_LABEL, next_step=msg, can_recheck=False, fund_changed=True,
+                 stop_reason=None, missing=[], data_request=None)
+        v["explain"] = {"basis": [CHANGED_BASIS], "reason": FUND_CHANGED_LABEL, "next": msg}
+    elif changed:
+        v["explain"] = {"basis": [CHANGED_BASIS], "reason": CHANGED_LABEL, "next": CHANGED_NEXT}
+    else:
+        v["explain"] = _clean_obj(_explain(st, pend, v["status_label"], v["next_step"]), jd)
     return v
