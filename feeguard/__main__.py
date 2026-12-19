@@ -52,6 +52,10 @@ def _show_request(fund, req):
     for e in req.get("excluded_documents", []):
         print(f"  ⊘ 적용하지 않음: {e['doc']} — {e['reason']}")
     for i in req["issues"]:
+        cc = i.get("crosscheck")
+        if cc:                                   # D: 규칙·Claude 대조 보류는 두 결과·원문·제안값을 줄로 나눠 보여 준다
+            _show_crosscheck(i, cc)
+            continue
         print(f"  {'✗ 판단 보류' if i['level'] == 'blocker' else '! 경고'}: {i['message']}  (issue_id={i['id']})")
     for e in req.get("errors", []):
         print(f"  ! 이전 입력 오류: {e}")
@@ -62,6 +66,30 @@ def _show_request(fund, req):
         print(f"  ↺ 이전 승인 v{e['approved_version']}({e['approver']})의 사람 수정: {FIELD_KO.get(e['field'], e['field'])} {e.get('old')} → {e['new']} "
               f"(사유: {e['reason']}) — 문서나 판독값이 달라져 자동 적용하지 않음. 계속 맞으면 다시 입력하세요.")
     print("=" * 78)
+
+
+def _show_crosscheck(i, cc):
+    from .crosscheck import STATUS_KO
+    from .terms import show_value
+    print(f"  ✗ 판단 보류: {i['doc']} 규칙 판독과 Claude 판독 대조 — {STATUS_KO.get(cc['status'], cc['status'])}  (issue_id={i['id']})")
+    if cc["status"] == "error":
+        print(f"      사유: {cc.get('error')}")
+        print("    → 대조할 수 없어 계산 보류: 다시 실행하거나 규칙 판독(offline)으로 실행(메모·값 입력으로는 진행 불가)")
+        return
+    for d in cc.get("diffs", []):
+        print(f"      [{d['label']}]")
+        print(f"        규칙  : {d['rule']}")
+        print(f"        Claude: {d['claude']}")
+        if d.get("quote"):
+            print(f"        원문  : \"{d['quote'][:150]}\"" + (f" ({d['section']})" if d.get("section") else ""))
+    for r in cc.get("rejected", []):
+        print(f"      ⊘ 받지 않음(원문 대조 실패): {r['item']} {r.get('value')} — {r['reason']}")
+    for p in cc.get("proposals", []):
+        when = f" ({p['from']}부터)" if p.get("from") else ""
+        print(f"      ▷ 제안값(확정 아님, 자동 입력 안 함): {FIELD_KO.get(p['field'], p['field'])} {show_value(p['field'], p['value'])}{when}"
+              f" — Claude 판독, 원문 대조 통과 — 원문 \"{p['quote'][:150]}\" ({i['doc']} {p['section']}, {p['page']}쪽)")
+    flds = ", ".join(FIELD_KO.get(f, f) for f in (i.get("fields") or []))
+    print(f"    → 원문을 확인하고 {flds}을(를) 근거와 함께 직접 입력하세요(--edit 필드=값, 사유 필수). 메모만으로는 진행 불가")
 
 
 def _show_scope(sv):

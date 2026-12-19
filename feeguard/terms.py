@@ -47,6 +47,20 @@ FIELD_KO = {
 }
 
 
+def show_value(field: str, value) -> str:
+    """사람이 읽는 글(내부 메모·질의서·조건 결정 메모)에 쓸 값. 요율 조건만 %로(0.0175 → 1.75%), 다른 조건은 저장된 글자 그대로.
+    저장된 값·계산·조건표 지문에는 쓰지 않는다(표시 전용, C)."""
+    if value is None:
+        return "없음"
+    if FIELD_TYPES.get(field) == "rate":
+        try:
+            d = D(str(value)) * 100
+        except Exception:
+            return str(value)
+        return f"{d:.4f}".rstrip("0").rstrip(".") + "%"
+    return str(value)
+
+
 def typed(field: str, value):
     t = FIELD_TYPES[field]
     if value is None:

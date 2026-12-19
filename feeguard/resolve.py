@@ -13,7 +13,7 @@ import re
 from pathlib import Path
 from decimal import Decimal
 
-from .terms import FIELD_KO
+from .terms import FIELD_KO, show_value
 
 import os
 
@@ -165,6 +165,21 @@ def _addendum_unread(issues: list, d, x: dict):
                              fields=["mgmt_rate_ip", "mgmt_rate_post"]))
 
 
+def _crosscheck_issue(issues: list, notes: list, d, x: dict):
+    """D: Claude 경로에서만 붙는 '규칙 판독 ↔ Claude 판독' 대조 기록(crosscheck)을 본다. 기록이 없으면(규칙 추출기 실행) 아무것도 하지 않는다.
+    같음 → 메모 한 줄. 그 밖(다름·한쪽만 읽음·원문에 없는 인용·호출 실패·형식 오류) → 판단 보류. 메모로는 풀 수 없고(resolvable=False),
+    걸린 요율(fields)을 원문을 보고 근거와 함께 직접 입력하면 풀린다. 호출 실패·형식 오류는 fields가 없어 다시 실행해야 한다."""
+    cc = x.get("crosscheck")
+    if not cc:
+        return
+    from .crosscheck import agree_note, issue_message
+    if cc["status"] == "agree":
+        notes.append(agree_note(d.doc_id, cc))
+        return
+    issues.append(_issue("blocker", "llm_crosscheck", issue_message(d.doc_id, cc), d.doc_id, fields=cc.get("fields"), resolvable=False,
+                         crosscheck={k: cc.get(k) for k in ("reader", "status", "diffs", "rejected", "proposals", "error")}))
+
+
 # ---- 부속문서 귀속(2026-12 재평가 5절, 평가자 보완 ⑤A): 머리말의 펀드 식별자로 '이 펀드의 문서인가'를 확인한다.
 #      머리말 = 문서 첫머리에서 첫 번호 조항·첫 본문 문장이 나오기 전까지(최대 6줄). 본문 속 다른 펀드 언급은 보지 않는다.
 _HEADER_ID = re.compile(r"\(Fund(?:\s+reference)?\s+([A-Za-z0-9][A-Za-z0-9_\-]*)\)|Fund\s+ID:\s*([A-Za-z0-9][A-Za-z0-9_\-]*)"
@@ -266,6 +281,7 @@ def resolve(docs: list, ext: dict, statements: list, attribution_issues: list | 
     have = {d.number for d in amends}
     for d in amends:
         ax = ext.get(d.doc_id, {})
+        _crosscheck_issue(issues, notes, d, ax)
         for ref in ax.get("references", []):
             if ref not in have:
                 issues.append(_issue("blocker", "missing_document",
@@ -278,7 +294,7 @@ def resolve(docs: list, ext: dict, statements: list, attribution_issues: list | 
         for c in ax.get("changes", []):
             tl.setdefault(c["field"], []).append({"value": c["value"], "from": c["from_date"], "kind": "amendment",
                                                  "doc": d.doc_id, "section": c["section"], "page": c["page"], "quote": c["quote"]})
-            notes.append(f"{d.doc_id} §{c['section']}: {FIELD_KO[c['field']]} → {c['value']} ({c['from_date']}부터)")
+            notes.append(f"{d.doc_id} §{c['section']}: {FIELD_KO[c['field']]} → {show_value(c['field'], c['value'])} ({c['from_date']}부터)")
     if amends and max(have) != len(have):
         issues.append(_issue("blocker", "missing_document", f"변경계약 번호가 연속되지 않음: {sorted(have)} → 빠진 변경계약의 조건 변경을 알 수 없어 계산 보류",
                              resolvable=False))
@@ -290,6 +306,7 @@ def resolve(docs: list, ext: dict, statements: list, attribution_issues: list | 
     excluded = []
     for d in [d for d in docs if d.kind == "side_letter"]:
         sx = ext.get(d.doc_id, {})
+        _crosscheck_issue(issues, notes, d, sx)          # 수신인 판정(적용 안 함·귀속 보류)보다 먼저: 판독이 다르면 빠지지 않고 보류
         addressee = sx.get("addressee") or ""
         rel = match_party(addressee, investor) if addressee else "unclear"
         if rel == "different":
@@ -318,14 +335,15 @@ def resolve(docs: list, ext: dict, statements: list, attribution_issues: list | 
             tl.setdefault(f, []).append({"value": c["value"], "from": None, "kind": "side_letter", "doc": d.doc_id,
                                          "section": c["section"], "page": c["page"], "quote": c["quote"]})
             if base:
-                notes.append(f"적용 조건 결정: LPA §{base['section']}의 {FIELD_KO[f]} {base['value']}는 인용이 원문과 일치하지만, "
-                             f"이 투자자에게는 사이드레터 §{c['section']}의 {c['value']}가 우선 적용")
+                notes.append(f"적용 조건 결정: LPA §{base['section']}의 {FIELD_KO[f]} {show_value(f, base['value'])}는 인용이 원문과 일치하지만, "
+                             f"이 투자자에게는 사이드레터 §{c['section']}의 {show_value(f, c['value'])}가 우선 적용")
         if sx.get("mfn"):
             issues.append(_issue("blocker", "mfn", "사이드레터에 MFN(다른 투자자의 더 유리한 조건을 선택할 권리) 조항이 있으나, "
                                  "선택권 행사 여부와 다른 투자자 조건이 문서에 없음 → 최종 요율 확정 불가", d.doc_id))
 
     # ---- 키맨 통지
     for d in [d for d in docs if d.kind == "notice"]:
+        _crosscheck_issue(issues, notes, d, ext.get(d.doc_id, {}))
         for c in ext.get(d.doc_id, {}).get("changes", []):
             orig = tl.get("investment_period_end", [{}])[0].get("value")
             if orig and c["value"] and c["value"] >= orig:

@@ -2,6 +2,7 @@
 
 추출기 두 가지
   · ClaudeExtractor : Claude API 구조화 출력(tool use). 실제 계약서용. ※ 이 작업 환경에는 API 키가 없어 실제 호출은 미검증
+                      LPA는 Claude가 추출. 부속문서(변경계약·사이드레터·통지)는 규칙과 Claude가 각각 읽고 대조(D) — crosscheck.py
   · OfflineExtractor: 규칙 기반. 합성 문체 A·B에 맞춰 작성했다. 문체 C(표 형식, bp 표기)는 일부러 고려하지 않았다(held-out)
 
 검증 (외부 평가 3번: "인용이 원문에 있다는 것만으로는 부족하다")
@@ -265,7 +266,8 @@ class OfflineExtractor:
         }
         return {f: self._pick(f, idx, R[f]) for f in (fields or LPA_FIELDS)}
 
-    # ---- 부속문서(변경계약·사이드레터·통지)는 아래 모듈 함수(rule_*)가 처리한다. 두 추출기가 같은 함수를 호출한다.
+    # ---- 부속문서(변경계약·사이드레터·통지)는 아래 모듈 함수(rule_*)가 처리한다. 두 추출기가 같은 함수를 호출한다
+    #      (ClaudeExtractor는 여기에 Claude 판독과의 대조를 더한다 — D).
     #      (v3에서는 ClaudeExtractor가 이 클래스의 메서드를 빌려 써서 내부 보조 메서드를 못 찾는 오류가 있었다 — 2026-12 재평가 4.5)
     def extract_amendment(self, doc: Document) -> dict:
         return rule_extract_amendment(doc, self.name)
@@ -411,18 +413,40 @@ class ClaudeExtractor:
             out[k] = Extraction(k, str(r["value"]), quote, doc.doc_id, section, hits[0].page if hits else 0, extractor=self.name)
         return out
 
-    # 부속 문서는 규칙 처리(공통 함수)를 쓴다. 추출 기록에는 실제로 처리한 쪽(규칙)의 이름을 남긴다 — 'claude'로 표시하지 않음.
-    # (부속문서의 Claude 추출은 2단계 과제로 보류: 2026-12-10 사용자 결정)
+    # ---- 부속문서(변경계약·사이드레터·통지): 규칙과 Claude가 각각 읽고 대조한다(D, 2026-12-18. 12-10 '보류' 결정은 취소됨).
+    #      조건표에 들어가는 값·인용·추출기 이름은 규칙 판독 그대로(ADDENDUM_NAME). 두 판독이 같을 때만 진행하므로 같은 값이다.
+    #      Claude 판독과 대조 결과는 'crosscheck' 기록(JSON 값만)으로 덧붙이고, 같지 않으면 resolve.py가 판단 보류(llm_crosscheck)를 만든다.
+    #      Claude 호출 실패·답 형식 오류도 보류(조용히 규칙 결과만으로 진행하지 않음). 상세: crosscheck.py
     ADDENDUM_NAME = OfflineExtractor.name
 
+    def _ask_addendum(self, kind: str, doc: Document):
+        """반환 (도구 답 사전 | None, 실패 사유 | None). 예외를 밖으로 내지 않는다(실패는 대조 기록에 남겨 보류)."""
+        from .crosscheck import ADDENDUM_SYSTEM, TOOLS, user_message
+        tool = TOOLS[kind]
+        try:
+            msg = self.client.messages.create(model=self.model, max_tokens=2000, system=ADDENDUM_SYSTEM, tools=[tool],
+                                              tool_choice={"type": "auto"}, messages=[{"role": "user", "content": user_message(kind, doc)}])
+        except Exception as e:                                   # 네트워크·인증·한도 등. 메시지는 앞부분만 남긴다
+            return None, f"Claude 호출 실패({type(e).__name__}: {str(e)[:200]})"
+        inp = next((c.input for c in (getattr(msg, "content", None) or [])
+                    if getattr(c, "type", None) == "tool_use" and getattr(c, "name", tool["name"]) == tool["name"]), None)
+        if inp is None:
+            return None, f"Claude 답 형식 오류: {tool['name']} 도구를 호출하지 않음"
+        return inp, None
+
+    def _with_crosscheck(self, kind: str, doc: Document, rule: dict) -> dict:
+        from .crosscheck import build
+        inp, err = self._ask_addendum(kind, doc)
+        return {**rule, "crosscheck": build(kind, doc, rule, inp, err, self.name)}
+
     def extract_amendment(self, doc: Document) -> dict:
-        return rule_extract_amendment(doc, self.ADDENDUM_NAME)
+        return self._with_crosscheck("amendment", doc, rule_extract_amendment(doc, self.ADDENDUM_NAME))
 
     def extract_side_letter(self, doc: Document) -> dict:
-        return rule_extract_side_letter(doc, self.ADDENDUM_NAME)
+        return self._with_crosscheck("side_letter", doc, rule_extract_side_letter(doc, self.ADDENDUM_NAME))
 
     def extract_notice(self, doc: Document) -> dict:
-        return rule_extract_notice(doc, self.ADDENDUM_NAME)
+        return self._with_crosscheck("notice", doc, rule_extract_notice(doc, self.ADDENDUM_NAME))
 
 
 def as_dict(e: Extraction | None):

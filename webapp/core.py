@@ -32,9 +32,13 @@ if str(ROOT) not in sys.path:
 
 from feeguard import agent, runner                      # noqa: E402
 from feeguard.agent import review_period_problems       # noqa: E402
+from feeguard.crosscheck import STATUS_KO as CC_STATUS_KO   # noqa: E402
 from feeguard.docs import read_document                  # noqa: E402
+from feeguard.evidence import carry_dates, carry_evidence, ko_line, quarter_evidence  # noqa: E402
 from feeguard.synth import LP_NAME, _pdf, generate, write_mfn_evidence   # noqa: E402
 from feeguard.terms import FIELD_KO                      # noqa: E402
+from webapp import claude_read                           # noqa: E402  W: Claude로 읽기(키는 claude_read만 다룸)
+from webapp.display import reader_label                  # noqa: E402
 
 DEFAULT_BASE = Path(tempfile.gettempdir()) / "feeguard_web"
 MAX_SPACES = 20                 # 동시에 두는 방문자 공간 수. 차면 실행 중이 아닌 가장 오래 쉰 공간부터 지운다(새 방문자를 막지 않음)
@@ -56,8 +60,11 @@ CASES = {
                "about": "2026년 연간 검토를 의뢰했는데 4분기 보고서가 없습니다. 받은 분기만으로 완료하지 않는지 봅니다."},
     "f07": {"title": "F07 기본 사례", "fund": "F07", "investor": LP_NAME, "period": ANNUAL,
             "about": "합성 펀드 F07을 그대로 연간 검토합니다(사이드레터 수신인 = 검토 대상 투자자)."},
+    "f13": {"title": "F13 · 표 형식 계약서(성과보수 과다 청구)", "fund": "F13", "investor": LP_NAME, "period": ANNUAL,
+            "about": "계약서가 표 형식입니다. 규칙 판독으로는 표를 읽지 못해 사람 검토로 멈추고, Claude로 읽으면 끝까지 갑니다."},
 }
-CASE_ORDER = ["scene1", "scene2", "scene3", "f07"]
+CASE_ORDER = ["scene1", "scene2", "scene3", "f07", "f13"]
+READERS = ("rules", "claude")
 
 _HEX32 = re.compile(r"^[0-9a-f]{32}$")
 _HEX12 = re.compile(r"^[0-9a-f]{12}$")
@@ -216,18 +223,21 @@ def delete_space(base, sid):
 
 
 # ============================================================ 작업 폴더
-def new_job(base, sid, case: str | None = None) -> str:
-    """'새로 시작': 새 작업 폴더(입력·ck.sqlite·mem). 준비된 사례면 합성 원본을 복사해 장면대로 바꾼다."""
+def new_job(base, sid, case: str | None = None, reader: str = "rules") -> str:
+    """'새로 시작': 새 작업 폴더(입력·ck.sqlite·mem). 준비된 사례면 합성 원본을 복사해 장면대로 바꾼다.
+    reader: 읽기 방식(rules = 규칙 판독, claude = Claude로 읽기). 작업마다 고정한다."""
     d = space_dir(base, sid)
     if case is not None and case not in CASES:
         raise WebError("알 수 없는 준비된 사례입니다.")
+    if reader not in READERS:
+        raise WebError("읽기 방식을 골라 주세요.")
     _touch(d)
     jid = uuid.uuid4().hex[:12]
     _forget_runs(d)                                     # 이전 작업의 실행 자료는 더 쓰지 않는다
     jd = d / "jobs" / jid
     (jd / "fund").mkdir(parents=True)
     job = {"id": jid, "case": case, "fund_id": None, "folder": None, "investor": None, "period": None, "amendments": None,
-           "runs": [], "current": None, "tokens": [], "inputs_changed": False, "created": time.time()}
+           "runs": [], "current": None, "tokens": [], "inputs_changed": False, "created": time.time(), "reader": reader}
     if case is None:                                    # 업로드 작업: 고정 이름 폴더에 받는다
         job["folder"] = UPLOAD_FOLDER
         for sub in UPLOAD_KINDS:
@@ -263,7 +273,7 @@ def new_job_from(base, sid, src_jid) -> str:
     sj = _read_json(src / "job.json") or {}
     if sj.get("case") is not None:
         raise WebError("준비된 사례는 투자자·의뢰 기간이 고정입니다. [이 사례로 새로 시작]을 눌러 주세요.")
-    jid = new_job(base, sid, None)
+    jid = new_job(base, sid, None, reader=sj.get("reader") or "rules")      # 읽기 방식은 원래 작업 그대로
     jd = job_dir(base, sid, jid)
     shutil.rmtree(jd / "fund" / UPLOAD_FOLDER)
     shutil.copytree(src / "fund" / UPLOAD_FOLDER, jd / "fund" / UPLOAD_FOLDER)
@@ -340,9 +350,12 @@ def new_token() -> str:
     return uuid.uuid4().hex
 
 
-def run_action(base, sid, jid, token: str, action: str, **kw) -> dict:
+def run_action(base, sid, jid, token: str, action: str, progress=None, **kw) -> dict:
     """화면 버튼 하나 = 요청 하나. 같은 1회용 번호의 요청은 한 번만 실행한다(두 번 눌러도, 다른 탭에서 눌러도).
-    반환 {"repeat": bool, "message": str}. 안내할 문제는 WebError로 알린다."""
+    반환 {"repeat": bool, "message": str}. 안내할 문제는 WebError로 알린다.
+    progress: Claude로 읽기 작업에서 '지금 무엇을 읽는 중인지' 알릴 함수(규칙 판독 작업에서는 불리지 않음)."""
+    if action in _PROGRESS_ACTIONS:
+        kw["progress"] = progress
     jd = job_dir(base, sid, jid)
     if not isinstance(token, str) or not _HEX32.match(token):
         raise WebError("요청 번호가 올바르지 않습니다. 화면을 새로 불러와 주세요.")
@@ -409,8 +422,8 @@ def _status_message(st, pend) -> str:
             "rejected": "반려됨"}.get(st.get("status"), f"상태: {status_label(st.get('status'), None)}")   # 영어 상태 이름을 보이지 않음
 
 
-def _act_start(base, jd, job, investor=None, period_from=None, period_to=None, amendments=None):
-    if job["runs"]:
+def _act_start(base, jd, job, investor=None, period_from=None, period_to=None, amendments=None, progress=None):
+    if job["runs"] or job.get("claude_hold"):
         raise WebError("이 작업은 이미 실행했습니다. 처음부터 다시 하려면 [새로 시작]을 눌러 주세요.")
     if job.get("case"):                                  # 준비된 사례: 투자자·기간은 사례에 고정
         inv, period = job["investor"], list(job["period"])
@@ -421,10 +434,165 @@ def _act_start(base, jd, job, investor=None, period_from=None, period_to=None, a
             raise WebError("계약 문서와 분기 보고서를 먼저 올려 주세요(둘 다 1개 이상).")
         job["fund_id"] = job.get("fund_id") or detect_fund_id(fd)
     amend = " ".join(str(amendments or "").split())[:500] or None
+    ex = None
+    if job.get("reader") == "claude":                   # 호출 전 검사: 키 → 이 방문 횟수 → 문서 크기 → 서버 하루 횟수(여기서 1회 셈)
+        _claude_key_or_stop()
+        _claude_session_or_stop(jd)
+        _claude_docs_or_stop(jd, job)
+        _claude_reserve(base, jd)
+        ex = claude_read.new_extractor(base, progress)
+        job["claude_model"] = ex.model
     job.update(investor=inv, period=period, amendments=amend, run_fund_id=job["fund_id"])   # 실행할 때의 펀드 ID를 남긴다
-    rid, st, pend = runner.start(job["fund_id"], _fund_dir(jd, job), mode="interactive", investor=inv,
-                                 review_period=tuple(period), amendments_check=amend, **_paths(jd))
+    if ex is None:
+        rid, st, pend = runner.start(job["fund_id"], _fund_dir(jd, job), mode="interactive", investor=inv,
+                                     review_period=tuple(period), amendments_check=amend, **_paths(jd))
+        return _record(jd, job, st, pend)
+    try:
+        rid, st, pend = runner.start(job["fund_id"], _fund_dir(jd, job), mode="interactive", investor=inv, extractor=ex,
+                                     review_period=tuple(period), amendments_check=amend, **_paths(jd))
+    except Exception as e:                              # LPA 판독 실패·시간 초과·형식 오류·상한 → 보류(규칙 결과로 바꾸지 않음)
+        return _claude_hold(jd, job, e, ex)
+    job["claude_calls"] = ex.client.calls
+    _say(progress, "끝 — 결과를 화면에 그립니다(계산은 승인 뒤 Python이 합니다)")
     return _record(jd, job, st, pend)
+
+
+# ============================================================ W: Claude로 읽기(키·호출 감싸기는 claude_read.py)
+CLAUDE_HOLD_LABEL = "Claude 판독 보류(계산하지 않음)"
+CLAUDE_HOLD_NEXT = ("Claude 판독을 받지 못해 계산하지 않았습니다. 규칙 판독 결과로 자동으로 바꾸지 않습니다 → "
+                    "[규칙 판독으로 다시 실행]을 누르거나, 남은 횟수가 있으면 [Claude로 다시 시도]를 누르세요.")
+LIMIT_HINT = " → 규칙 판독으로 해 보거나, 아래 '저장된 실제 호출 결과'(합성 16개 펀드 실제 호출 기록)를 보세요."
+
+
+def _say(progress, msg):
+    if progress:
+        try:
+            progress(msg)
+        except Exception:
+            pass
+
+
+def _claude_key_or_stop():
+    s = claude_read.status()
+    if not s["ok"]:
+        raise WebError(s["reason"])
+
+
+def _space_runs(space: Path) -> int:
+    return int((_read_json(space / "space.json", {}) or {}).get("claude_runs") or 0)
+
+
+def _claude_session_or_stop(jd: Path):
+    if _space_runs(jd.parent.parent) >= claude_read.SESSION_RUNS:
+        raise WebError(f"이 방문에서 쓸 수 있는 Claude 실행 {claude_read.SESSION_RUNS}회를 다 썼습니다" + LIMIT_HINT)
+
+
+def _claude_docs_or_stop(jd: Path, job: dict):
+    """Claude 경로 문서 상한(규칙 판독에는 적용하지 않음). 걸리면 호출 전에 멈추고 횟수에 세지 않는다."""
+    files = agent.input_files(_fund_dir(jd, job), "documents")
+    if len(files) > claude_read.MAX_DOCS:
+        raise WebError(f"Claude로 읽기는 계약 문서 {claude_read.MAX_DOCS}개까지입니다(지금 {len(files)}개) → 규칙 판독으로 실행하거나 문서를 줄여 주세요.")
+    for p in files:
+        d = read_document(p)
+        if d.pages > claude_read.MAX_PAGES:
+            raise WebError(f"Claude로 읽기는 문서당 {claude_read.MAX_PAGES}쪽까지입니다({p.stem}: {d.pages}쪽) → 규칙 판독으로 실행해 주세요.")
+        if len(d.text) > claude_read.MAX_CHARS:
+            raise WebError(f"Claude로 읽기는 문서당 {claude_read.MAX_CHARS:,}자까지입니다({p.stem}: {len(d.text):,}자) → 규칙 판독으로 실행해 주세요.")
+
+
+def _claude_reserve(base, jd: Path):
+    """서버 하루 횟수 1회 + 이 방문 횟수 1회(호출 전에 센다)."""
+    try:
+        claude_read.reserve_run(base)
+    except claude_read.ClaudeFailed as e:
+        raise WebError(str(e) + LIMIT_HINT) from None
+    space = jd.parent.parent
+    sp = _read_json(space / "space.json", {}) or {}
+    sp["claude_runs"] = int(sp.get("claude_runs") or 0) + 1
+    _write_json(space / "space.json", sp)
+
+
+def _claude_hold(jd: Path, job: dict, e: Exception, ex) -> str:
+    reason = claude_read.redact(claude_read.failure_reason(e))
+    job["claude_hold"], job["claude_calls"] = reason, getattr(ex.client, "calls", None)
+    _write_json(jd / "result.json", {"state": {}, "pending": None, "claude_hold": reason, "saved": time.time()})
+    return f"상태: {CLAUDE_HOLD_LABEL} — {reason}. 규칙 판독 결과로 바꾸지 않았습니다."
+
+
+def _claude_for_existing(base, jd: Path, job: dict, progress, count_run: bool):
+    """같은 작업의 다시 검사·승인 재개: 제품이 이 실행의 추출기를 다시 쓸 때 Meter가 끼워진 추출기를 쓰게 한다.
+    다시 검사(count_run)는 Claude를 다시 부르므로 횟수에 센다. 승인 재개는 보통 Claude를 부르지 않는다(키가 없으면 끼우지 않음)."""
+    if job.get("reader") != "claude":
+        return None
+    if count_run:
+        _claude_key_or_stop()
+        _claude_session_or_stop(jd)
+        _claude_docs_or_stop(jd, job)
+        _claude_reserve(base, jd)
+    elif not claude_read.status()["ok"]:
+        return None
+    ex = claude_read.new_extractor(base, progress)
+    if job.get("current"):
+        agent.RUNTIME.setdefault(job["current"], {})["extractor"] = ex
+    return ex
+
+
+def claude_status(base, sid=None) -> dict:
+    """화면의 읽기 방식 선택지: 쓸 수 있는지, 아니면 이유, 남은 횟수."""
+    s = claude_read.status()
+    day = claude_read.day_left(base)
+    used = 0
+    if sid:
+        try:
+            used = _space_runs(space_dir(base, sid))
+        except SpaceGone:
+            used = 0
+    left = max(0, claude_read.SESSION_RUNS - used)
+    reason = s["reason"]
+    if not reason and left <= 0:
+        reason = f"이 방문에서 쓸 수 있는 Claude 실행 {claude_read.SESSION_RUNS}회를 다 썼습니다" + LIMIT_HINT
+    if not reason and (day["runs"] <= 0 or day["calls"] <= 0):
+        reason = "오늘 서버의 Claude 실행·호출 상한을 다 썼습니다" + LIMIT_HINT
+    return {"ok": not reason, "reason": reason, "model_label": s["model_label"], "session_left": left,
+            "session_max": claude_read.SESSION_RUNS, "day_runs_left": day["runs"], "day_runs_max": claude_read.DAY_RUNS}
+
+
+def retry_job(base, sid, jid, reader: str):
+    """'규칙 판독으로 다시 실행' / 'Claude로 다시 시도': 같은 사례(또는 같은 업로드 파일)로 새 작업을 만든다(지금 작업은 그대로 둠).
+    반환 (새 작업 ID, start에 넘길 입력)."""
+    if reader not in READERS:
+        raise WebError("읽기 방식을 골라 주세요.")
+    src = job_dir(base, sid, jid)
+    sj = _read_json(src / "job.json") or {}
+    if sj.get("case"):
+        return new_job(base, sid, sj["case"], reader=reader), {}
+    new = new_job_from(base, sid, jid)
+    jd = job_dir(base, sid, new)
+    job = _read_json(jd / "job.json")
+    job["reader"] = reader
+    _write_json(jd / "job.json", job)
+    per = sj.get("period") or [None, None]
+    return new, {"investor": sj.get("investor"), "period_from": per[0], "period_to": per[1], "amendments": sj.get("amendments")}
+
+
+B_DIR = ROOT / "docs" / "verification" / "b_live" / "live"
+
+
+def _md_section(md: str, title: str) -> str:
+    m = re.search(rf"^## {re.escape(title)}.*?$(.*?)(?=^## |\Z)", md, re.M | re.S)
+    return m.group(1).strip() if m else ""
+
+
+def saved_live() -> dict:
+    """B(2026-12-18) 저장된 실제 호출 결과: 지표 표·F13 장면 설명·F13 Opus 내부 메모·영문 질의서 초안(읽기 전용 파일)."""
+    def rd(p):
+        try:
+            return (B_DIR / p).read_text(encoding="utf-8")
+        except OSError:
+            return ""
+    md = rd("results.md")
+    return {"metrics_md": _md_section(md, "지표"), "f13_md": _md_section(md, "F13 장면"),
+            "review_md": rd("live/F13_scene/claude-opus-5-5/review.md"), "letter_md": rd("live/F13_scene/claude-opus-5-5/letter_draft.md")}
 
 
 def fund_changed(job) -> bool:
@@ -500,13 +668,14 @@ def build_decision(jd: Path, job: dict, d: dict) -> dict:
     return {"decision": "approve", "approver": approver, "edits": edits, "resolutions": res, "comment": comment}
 
 
-def _act_decide(base, jd, job, run_id=None, decision=None):
+def _act_decide(base, jd, job, run_id=None, decision=None, progress=None):
     _check_run_id(job, run_id)
     last = _read_json(jd / "result.json") or {}
     if not last.get("pending"):
         raise WebError("지금은 승인 대기 중인 요청이 없습니다.")
     _check_fund_same(job)
     dec = build_decision(jd, job, decision)
+    _claude_for_existing(base, jd, job, progress, count_run=False)
     st, pend = runner.resume(run_id, dec, _paths(jd)["db_path"])
     if str(st.get("stop_reason") or "").startswith("승인 거부"):
         # 엔진이 거부한 결정(최신 실행이 아님 등): 결과를 덮어쓰지 않고 이유만 알린다
@@ -514,7 +683,7 @@ def _act_decide(base, jd, job, run_id=None, decision=None):
     return _record(jd, job, st, pend)
 
 
-def _act_recheck(base, jd, job):
+def _act_recheck(base, jd, job, progress=None):
     """'자료 추가 후 다시 검사': 같은 작업 폴더·같은 의뢰 범위. 자료 대기면 recheck, 보류·중단·반려면 같은 범위로 다시 실행."""
     last = _read_json(jd / "result.json") or {}
     st0 = last.get("state") or {}
@@ -526,13 +695,22 @@ def _act_recheck(base, jd, job):
     if status == "done":
         raise WebError("이미 완료된 결과입니다. 다시 하려면 [새로 시작]을 눌러 주세요.")
     _check_fund_same(job)                                # 펀드 ID가 바뀌었으면 엔진을 부르지 않는다
-    if status == "awaiting_documents":
-        rid, st, pend = runner.recheck(job["fund_id"], investor=job["investor"], db_path=_paths(jd)["db_path"])
-    else:
-        rid, st, pend = runner.start(job["fund_id"], _fund_dir(jd, job), mode="interactive", investor=job["investor"],
-                                     review_period=tuple(job["period"]), amendments_check=job.get("amendments"),
-                                     supersedes=job["current"], revision=int(st0.get("revision") or 1) + 1,
-                                     why="이 보류·중단·반려로 끝남(웹: 자료 추가 후 다시 검사)", **_paths(jd))
+    ex = _claude_for_existing(base, jd, job, progress, count_run=True)
+    extra = {"extractor": ex} if ex is not None else {}
+    try:
+        if status == "awaiting_documents":
+            rid, st, pend = runner.recheck(job["fund_id"], investor=job["investor"], db_path=_paths(jd)["db_path"])
+        else:
+            rid, st, pend = runner.start(job["fund_id"], _fund_dir(jd, job), mode="interactive", investor=job["investor"],
+                                         review_period=tuple(job["period"]), amendments_check=job.get("amendments"),
+                                         supersedes=job["current"], revision=int(st0.get("revision") or 1) + 1,
+                                         why="이 보류·중단·반려로 끝남(웹: 자료 추가 후 다시 검사)", **extra, **_paths(jd))
+    except Exception as e:
+        if ex is None:
+            raise
+        return _claude_hold(jd, job, e, ex)
+    if ex is not None:
+        job["claude_calls"] = ex.client.calls
     return _record(jd, job, st, pend)
 
 
@@ -668,6 +846,8 @@ def _act_upload(base, jd, job, kind=None, files=None):
     msg = (f"{label} 올림: " + ", ".join(ok)) if ok else ""
     if ok and fund_changed(job):
         msg += ". " + fund_changed_message(job)
+    elif ok and last.get("pending"):
+        msg += ". " + PENDING_CHANGED
     if bad:
         raise WebError(((msg + " / ") if msg else "") + "받지 않은 파일: " + "; ".join(f"{n} — {w}" for n, w in bad))
     if not ok:
@@ -701,6 +881,8 @@ def _act_remove(base, jd, job, kind=None, name=None):
     job["inputs_changed"] = bool(job["runs"])
     if fund_changed(job):
         return f"{label} 뺌: {name}. " + fund_changed_message(job)
+    if last.get("pending"):                                 # 승인 대기 중에는 [자료 추가 후 다시 검사] 버튼이 없다
+        return f"{label} 뺌: {name}. {PENDING_CHANGED}"
     return f"{label} 뺌: {name}." + (" 자료가 바뀌었습니다 → [자료 추가 후 다시 검사]를 눌러 주세요." if job["runs"] else "")
 
 
@@ -755,6 +937,7 @@ def example_zip(base, which: str) -> bytes:
 
 _ACTIONS = {"start": _act_start, "decide": _act_decide, "recheck": _act_recheck, "add_q4": _act_add_q4, "upload": _act_upload,
             "remove": _act_remove}
+_PROGRESS_ACTIONS = ("start", "decide", "recheck")
 
 
 # ============================================================ 화면 문구 바꾸기
@@ -788,11 +971,12 @@ def clean_text(text, jd: Path | None = None) -> str:
     s = _CMD_ANY.sub("웹 화면의 버튼", s)
     s = (s.replace("--review-from/--review-to", "의뢰 기간 칸").replace("--review-from", "의뢰 기간 칸").replace("--review-to", "의뢰 기간 칸")
          .replace("statements 폴더에 넣은 뒤", "분기 보고서를 올린 뒤").replace("statements에 넣은 뒤", "분기 보고서를 올린 뒤")
+         .replace("documents 폴더에서 제외 후 재실행", "계약 문서 목록에서 뺀 뒤 " + RECHECK_HINT)   # '빼고 후 재실행' 방지
          .replace("documents 폴더에서 제외", "계약 문서 목록에서 빼고").replace("documents 폴더에서 빼고", "계약 문서 목록에서 빼고"))
     s = _WIN_PATH.sub(_basename, s)
     s = _POSIX_PATH.sub(_basename, s)
     s = _REL_PATH.sub(_basename, s)
-    return s
+    return claude_read.redact_shape(s)                  # W: 키 모양 글자 2차 방어(규칙 판독 문구에는 해당 글자가 없어 그대로)
 
 
 def _clean_obj(o, jd):
@@ -816,15 +1000,75 @@ def _published_file(st: dict, name: str) -> str | None:
 
 def _quarters(st: dict) -> list[dict]:
     """분기별 표 + 원인 진단. 한 후보 안의 여러 원인은 엔진에서 '함께 일어남'이라는 뜻이라 ' + '로 잇는다.
-    진단 상태(엔진의 원인 진단): ok(차이 없음) / explained(후보 1개가 금액을 재현) / ambiguous(여러 후보가 같은 금액을 재현) / unexplained."""
+    진단 상태(엔진의 원인 진단): ok(차이 없음) / explained(후보 1개가 금액을 재현) / ambiguous(여러 후보가 같은 금액을 재현) / unexplained.
+    C: 후보마다 근거 조항(evidence: 한국어 줄 목록) — 내부 메모와 같은 함수(feeguard.evidence)로 고른다(웹이 따로 고르지 않음)."""
     out = []
+    tl = (st.get("approval") or {}).get("timeline") or {}
+    qinfo = {(x.get("quarter") or {}).get("period"): x.get("quarter") for x in st.get("statements") or [] if isinstance(x, dict)}
     for q in (st.get("results") or {}).get("quarters") or []:
         dg = q.get("diagnosis") or {}
-        cands = [" + ".join(c.get("ko") or []) for c in dg.get("candidates") or []]
+        cs = [c for c in dg.get("candidates") or [] if c.get("ko")]
+        qd = qinfo.get(q.get("period"))
+        ev = [[ko_line(x) for x in quarter_evidence(tl, qd, c.get("hypotheses") or [])] if (tl and qd) else [] for c in cs]
         out.append({"period": q.get("period"), "flag": bool(q.get("flag")), "integrity": q.get("integrity") or [],
                     "rows": [{k: r.get(k) for k in ("label", "billed", "expected", "diff", "flag")} for r in q.get("rows") or []],
-                    "diagnosis": dg.get("status") or "ok", "candidates": [c for c in cands if c]})
+                    "diagnosis": dg.get("status") or "ok", "candidates": [" + ".join(c["ko"]) for c in cs], "evidence": ev})
     return out
+
+
+def _carries(st: dict) -> list[dict]:
+    """성과보수(분배)별 청구·재계산·차이·원인 후보·근거 조항(feeguard.evidence로 고름, 웹이 따로 고르지 않음)."""
+    tl = (st.get("approval") or {}).get("timeline") or {}
+    out = []
+    for c in (st.get("results") or {}).get("carries") or []:
+        cs = [x for x in c.get("candidates") or [] if x.get("ko")]
+        ev = []
+        for k, x in enumerate(cs, 1):
+            lines = [ko_line(y) for y in carry_evidence(tl, carry_dates(c), x.get("hypotheses") or [])] if tl else []
+            if lines:
+                ev.append("근거(이 분배 계산에 적용된 조항):" if len(cs) == 1 else f"후보 {k} 근거(이 분배 계산에 적용된 조항):")
+                ev += [f"- {y}" for y in lines]
+        out.append({"date": c.get("date"), "billed": str(c.get("billed")), "expected": str((c.get("expected") or {}).get("gp_carry")),
+                    "diff": str(c.get("diff")), "flag": bool(c.get("flag")), "history_flag": bool(c.get("history_flag")),
+                    "diagnosis": c.get("status") or "ok", "candidates": [" + ".join(x["ko"]) for x in cs], "evidence": ev})
+    return out
+
+
+def _crosschecks(st: dict) -> list[dict]:
+    """W: 부속문서마다 규칙 판독과 Claude 판독의 대조 기록(제품이 만든 crosscheck 기록을 그대로 옮김)."""
+    ext, out = st.get("ext") or {}, []
+    for d in st.get("docs") or []:
+        if d.get("kind") not in ("amendment", "side_letter", "notice"):
+            continue
+        cc = (ext.get(d["doc_id"]) or {}).get("crosscheck")
+        if not cc:
+            continue
+        out.append({"doc": d["doc_id"], "kind": d["kind"], "status": cc.get("status"), "status_ko": CC_STATUS_KO.get(cc.get("status"), cc.get("status")),
+                    "diffs": [{k: x.get(k) for k in ("item", "label", "rule", "claude", "quote", "section")} for x in cc.get("diffs") or []],
+                    "rejected": list(cc.get("rejected") or []), "proposals": list(cc.get("proposals") or []),
+                    "error": claude_read.redact(cc["error"]) if cc.get("error") else None})
+    return out
+
+
+READ_OK = "통과(인용·값·조항)"
+
+
+def _reader_rows(st: dict, timeline: dict) -> list[dict]:
+    """W: 승인 조건표의 줄마다(화면과 같은 순서) 누가 읽었는지와 원문 대조 결과. 조건표에는 원문 대조(1·2단계)를 통과한 값만 들어간다."""
+    ext, rows = st.get("ext") or {}, []
+    for f, entries in timeline.items():
+        for e in entries:
+            kind, x = e.get("kind"), ext.get(e.get("doc")) or {}
+            if kind == "human":
+                rows.append({"who": "승인자 수정", "check": "해당 없음(승인자 입력값)"})
+            elif kind == "lpa":
+                r = x.get(f) or {}
+                rows.append({"who": reader_label(r.get("extractor")), "check": READ_OK} if r else {"who": "판독 기록 없음", "check": "확인 안 됨"})
+            else:
+                cc = x.get("crosscheck")
+                who = ("규칙·Claude 각각 읽어 같음" if cc.get("status") == "agree" else f"규칙(Claude 대조: {CC_STATUS_KO.get(cc.get('status'))})") if cc else "규칙"
+                rows.append({"who": who, "check": READ_OK})
+    return rows
 
 
 DIAGNOSIS_TEXT = {"explained": "원인 후보(금액 재현됨, 확정 아님): {c}",
@@ -844,13 +1088,35 @@ def diagnosis_lines(q: dict) -> list[str]:
     return []
 
 
+NO_CLAUSE_TEXT = "재현되는 설명이 없어 근거 조항을 붙이지 않음"
+
+
+def evidence_lines(q: dict) -> list[str]:
+    """화면에 보일 근거 조항 줄(C). 원인 후보 1개면 그 근거, 여러 개면 후보마다, 원인 미상이면 근거가 없다는 문장, 차이 없으면 빈 목록."""
+    s, ev = q.get("diagnosis"), q.get("evidence") or []
+    if s == "unexplained":
+        return [NO_CLAUSE_TEXT]
+    if s not in ("explained", "ambiguous") or not ev:
+        return []
+    out = []
+    for k, lines in enumerate(ev, 1):
+        out.append("근거(이 분기 계산에 적용된 조항):" if s == "explained" else f"후보 {k} 근거(이 분기 계산에 적용된 조항):")
+        out += [f"- {x}" for x in lines] or ["- 근거 조항 없음(이 계산에 쓰인 해당 조건이 없음)"]
+    return out
+
+
+PENDING_CHANGED = ("자료가 바뀌었습니다 → [결정 제출]을 누르면 이 승인 요청은 무효가 되고(고른 결정은 적용되지 않음), "
+                   "바뀐 자료로 다시 검사합니다. 검사 결과에 따라 새 승인 요청이 나오거나, 필요한 자료를 요청하거나(자료 대기), "
+                   "입력 확인이 필요해 멈춥니다.")
 CHANGED_LABEL = "자료 바뀜 · 다시 검사 전"
 CHANGED_NEXT = "[자료 추가 후 다시 검사]를 누르세요."
 CHANGED_BASIS = "이전 검사 뒤에 자료가 바뀌었습니다(올리거나 뺌). 바뀐 자료는 [자료 추가 후 다시 검사]를 눌러야 검사합니다."
 FUND_CHANGED_LABEL = "펀드 ID 바뀜 · 새 작업 필요"
 
 
-def _next_step(status, pend, case, changed=False) -> str:
+def _next_step(status, pend, case, changed=False, pend_changed=False) -> str:
+    if pend and pend_changed:
+        return PENDING_CHANGED
     if pend:
         return "조건표와 근거 원문을 확인하고 승인·보류·반려 중 하나를 고르세요."
     if changed:
@@ -920,7 +1186,17 @@ def load_view(base, sid, jid) -> dict:
          "has_run": bool(job.get("runs")), "run_id": job.get("current"), "status": "awaiting_approval" if pend else status,
          "evidence_files": list_evidence(jd, job), "uploads": list_uploads(jd, job), "inputs_changed": changed}
     v["status_label"] = CHANGED_LABEL if changed else status_label(status, pend)
-    v["next_step"] = _next_step(status, pend, case, changed)
+    v["next_step"] = _next_step(status, pend, case, changed, pend_changed=bool(pend and job.get("inputs_changed")))
+    claude = job.get("reader") == "claude"             # W: 아래 값은 Claude로 읽기 작업에만 붙인다(규칙 작업의 화면 값은 그대로)
+    if claude:
+        label = claude_read.model_label(job.get("claude_model"))
+        v.update(reader="claude", claude_model=label, claude_calls=job.get("claude_calls"))
+        if job.get("claude_hold"):
+            reason = claude_read.redact(job["claude_hold"])
+            v.update(status="claude_hold", status_label=CLAUDE_HOLD_LABEL, next_step=CLAUDE_HOLD_NEXT, has_run=True, claude_hold=reason)
+            v["explain"] = {"basis": [f"읽기 방식: Claude({label})로 읽기 — 계약 문서를 보냈으나 판독을 받지 못함(호출 {job.get('claude_calls') or 0}회)"],
+                            "reason": f"{CLAUDE_HOLD_LABEL} — {reason}", "next": CLAUDE_HOLD_NEXT}
+            return v
     if not st:
         return v
     rep = st.get("report") or {}
@@ -943,6 +1219,13 @@ def load_view(base, sid, jid) -> dict:
         "can_recheck": status in ("awaiting_documents", "needs_human", "stopped_input", "failed") and not pend,
         "evidence_texts": _clean_obj(evidence_texts(jd, job), jd) if pend else {},
     })
+    carries = _carries(st)
+    if carries:                                         # 분배가 있을 때만(기존 준비 사례·예시 묶음에는 분배가 없어 화면이 그대로)
+        v["carries"] = carries
+    if claude:
+        ccs = _crosschecks(st)
+        v.update(crosschecks=_clean_obj(ccs, jd), crosscheck_error=any(c["status"] == "error" for c in ccs),
+                 reader_rows=_reader_rows(st, (pend or {}).get("timeline") or {}) if pend else [])
     if fund_changed(job):                               # 이어서 검사할 수 없음 → 새 작업 안내만
         msg = fund_changed_message(job)
         v.update(status_label=FUND_CHANGED_LABEL, next_step=msg, can_recheck=False, fund_changed=True,

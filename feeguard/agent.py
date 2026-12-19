@@ -395,8 +395,14 @@ def extract(s: S):
             r = {**r, "changes": [as_dict(c) for c in r.get("changes", [])]}
             out[d["doc_id"]] = r
             evs.append(ev("extract", "T3 조건추출", f"{d['doc_id']}: 조건 변경 {len(r['changes'])}건" +
-                          (", MFN 조항 발견" if r.get("mfn") else "") + (f", 참조 문서 Amendment No.{r['references']}" if r.get("references") else "")))
+                          (", MFN 조항 발견" if r.get("mfn") else "") + (f", 참조 문서 Amendment No.{r['references']}" if r.get("references") else "")
+                          + (_crosscheck_summary(r["crosscheck"]) if r.get("crosscheck") else "")))      # D: Claude 경로에서만
     return {"ext": out, "attempts": attempt, "events": evs}
+
+
+def _crosscheck_summary(cc: dict) -> str:
+    from .crosscheck import summary
+    return summary(cc)
 
 
 def verify(s: S):

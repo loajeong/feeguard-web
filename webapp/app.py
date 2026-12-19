@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -36,6 +37,7 @@ def _seed():
 
 
 # ============================================================ 세션과 요청
+RULES_OPT, CLAUDE_OPT = "규칙 판독(API 호출 없음)", "Claude로 읽기(실제 호출)"
 S = st.session_state
 for k, v in (("sid", None), ("jid", None), ("pending", None), ("msg", None), ("err", None), ("gone", False), ("up_n", 0)):
     S.setdefault(k, v)
@@ -60,22 +62,39 @@ def _ensure_space():
         S.sid = core.new_space(BASE)               # 방문자 공간은 첫 실행·첫 업로드 때 만든다
 
 
+def _progress():
+    """W: Claude로 읽기 진행 칸. 첫 알림이 올 때 만든다(규칙 판독에서는 알림이 없어 화면에 아무것도 생기지 않음)."""
+    box = {}
+
+    def cb(msg):
+        if "s" not in box:
+            box["s"] = st.status("Claude로 읽는 중…", expanded=True)
+        box["s"].write(show(msg))
+    return cb, box
+
+
 def _execute(p: dict):
+    cb, box = _progress()
     try:
         a, kw = p["action"], p["kw"]
         if a == "new_case":
             _ensure_space()
-            S.jid = core.new_job(BASE, S.sid, kw["case"])
-            r = core.run_action(BASE, S.sid, S.jid, p["token"], "start")
+            S.jid = core.new_job(BASE, S.sid, kw["case"], reader=kw.get("reader", "rules"))
+            r = core.run_action(BASE, S.sid, S.jid, p["token"], "start", progress=cb)
         elif a == "new_upload":
             _ensure_space()
-            S.jid = core.new_job(BASE, S.sid, None)
+            S.jid = core.new_job(BASE, S.sid, None, reader=kw.get("reader", "rules"))
             r = {"message": "새 업로드 작업을 만들었습니다. 계약 문서와 분기 보고서를 올린 뒤 [실행]을 누르세요."}
         elif a == "restart_inputs":                # 파일은 다시 올리지 않고 투자자·의뢰 기간만 고쳐 새 작업으로
             S.jid = core.new_job_from(BASE, S.sid, S.jid)
-            r = core.run_action(BASE, S.sid, S.jid, p["token"], "start", **kw)
+            r = core.run_action(BASE, S.sid, S.jid, p["token"], "start", progress=cb, **kw)
+        elif a == "retry":                         # W: 규칙 판독으로 다시 실행 / Claude로 다시 시도 → 새 작업
+            S.jid, skw = core.retry_job(BASE, S.sid, S.jid, kw["reader"])
+            r = core.run_action(BASE, S.sid, S.jid, p["token"], "start", progress=cb, **skw)
         else:
-            r = core.run_action(BASE, S.sid, S.jid, p["token"], a, **kw)
+            r = core.run_action(BASE, S.sid, S.jid, p["token"], a, progress=cb, **kw)
+        if "s" in box:
+            box["s"].update(label="Claude 판독 단계 끝", state="complete")
         if a == "upload":
             S.up_n += 1                            # 올린 뒤 파일 고르기 칸을 비운다
         S.msg = r["message"]
@@ -113,6 +132,49 @@ def _upload_panel(view, busy):
             ask("upload", kind=kind, files=[(f.name, f.getvalue()) for f in files])
 
 
+# 승인 조건표 열 너비(픽셀). 화면 폭 약 1,200픽셀에서 표 폭이 약 480픽셀이라, 그 안에 '종류'까지 잘리지 않게 앞 열을 맞추고
+# 긴 '원문 인용'은 옆으로 밀어 본다(표 내용·열 순서는 그대로)
+COND_COLS = {"조건": st.column_config.TextColumn(width=140), "값": st.column_config.TextColumn(width=95),
+             "적용 시작": st.column_config.TextColumn(width=65), "근거 문서": st.column_config.TextColumn(width=78),
+             "종류": st.column_config.TextColumn(width=85), "원문 인용": st.column_config.TextColumn(width="large")}
+
+
+def _smaller_headings(md: str) -> str:
+    """저장된 메모의 제목(#·##·###)을 화면에서만 세 단계 작게(#### 이하) — 펼침 칸 안 제목이 페이지 제목보다 커지지 않게. 파일은 그대로."""
+    return re.sub(r"^(#{1,6})(?=\s)", lambda m: "#" * min(6, len(m.group(1)) + 3), md or "", flags=re.M)
+
+
+def _retry_buttons(busy):
+    """W: [규칙 판독으로 다시 실행] [Claude로 다시 시도] — 둘 다 같은 사례(같은 파일)로 새 작업을 만든다."""
+    a, b = st.columns(2)
+    if a.button("규칙 판독으로 다시 실행", key="retry_rules", disabled=busy):
+        ask("retry", reader="rules")
+    if b.button(f"Claude로 다시 시도(이 방문 남은 {CS['session_left']}회)", key="retry_claude", disabled=busy or not CS["ok"]):
+        ask("retry", reader="claude")
+    if not CS["ok"]:
+        st.caption(show(CS["reason"]))
+
+
+def _crosscheck_panel(view):
+    """W: 부속문서마다 규칙 판독 ↔ Claude 판독 대조 결과(같음·다름·받지 않음·제안값·오류)."""
+    st.markdown("**부속문서 대조(규칙 판독 ↔ Claude 판독)** — 같을 때만 진행합니다. 제안값은 확정이 아니며 자동으로 입력하지 않습니다.")
+    for c in view.get("crosschecks") or []:
+        lines = [f"**{c['doc']}**: {c['status_ko']}"]
+        for d in c.get("diffs") or []:
+            lines.append(f"- {d['label']}: 규칙 {d['rule']} / Claude {d['claude']}" + (f" — 원문 \"{d['quote']}\"" if d.get("quote") else ""))
+        for r in c.get("rejected") or []:
+            v = r.get("value")
+            v = field_value(r["field"], v) if r.get("field") in FIELD_KO and v is not None else v
+            lines.append(f"- 받지 않음(원문 대조 실패): Claude 값 {'' if v is None else v} — {r.get('reason')}")
+        for p in c.get("proposals") or []:
+            when = f" ({p['from']}부터)" if p.get("from") else ""
+            lines.append(f"- 제안값(확정 아님, 자동 입력 안 함): {FIELD_KO.get(p['field'], p['field'])} {field_value(p['field'], p['value'])}{when}"
+                         f" — Claude 판독, 원문 대조 통과 — 원문 \"{p['quote']}\" ({c['doc']} §{p.get('section')}, {p.get('page')}쪽)")
+        if c.get("error"):
+            lines.append(f"- 오류: {c['error']} → 대조할 수 없어 계산 보류")
+        (st.info if c["status"] == "agree" else st.warning)(show("  \n".join(lines)))
+
+
 def _inputs_form(key, view, label):
     """투자자·의뢰 기간·변경계약 확인 내용 입력 칸."""
     with st.form(key):
@@ -135,10 +197,19 @@ if S.jid and S.sid:
     except core.SpaceGone as e:
         S.gone, S.err, S.jid = True, str(e), None
 busy = bool(S.pending) or bool(view and view.get("running"))
+CS = core.claude_status(BASE, S.sid)                # W: Claude로 읽기를 쓸 수 있는지·이유·남은 횟수(키 값은 보지 않음)
+if not CS["ok"] and S.get("reader_choice") == CLAUDE_OPT:
+    S.reader_choice = RULES_OPT
+use_claude = (view.get("reader") == "claude") if view else (S.get("reader_choice") == CLAUDE_OPT)
 
 st.markdown("### FeeGuard 사모펀드 보수 검증 — 웹 시연")
-st.warning("**합성 자료 시연용**입니다. 실제 계약서나 개인정보를 올리지 마세요. 결과와 질의서는 **초안**이며 이 도구는 아무것도 발송하지 않습니다. "
-           "계약 판독은 **규칙 판독**입니다(Claude API를 부르지 않음). 계산은 코드가 하고, 사람 승인 전에는 계산하지 않습니다.")
+if use_claude:
+    st.warning("**합성 자료 시연용**입니다. 실제 계약서나 개인정보를 올리지 마세요. 결과와 질의서는 **초안**이며 이 도구는 아무것도 발송하지 않습니다. "
+               f"계약 판독은 **Claude로 읽기**입니다(실제 Claude API 호출, {CS['model_label']}). LPA는 Claude가 읽고, 부속문서는 규칙과 Claude가 각각 "
+               "읽어 대조합니다. Claude가 준 값은 코드가 원문과 대조합니다. 계산은 코드가 하고, 사람 승인 전에는 계산하지 않습니다.")
+else:
+    st.warning("**합성 자료 시연용**입니다. 실제 계약서나 개인정보를 올리지 마세요. 결과와 질의서는 **초안**이며 이 도구는 아무것도 발송하지 않습니다. "
+               "계약 판독은 **규칙 판독**입니다(Claude API를 부르지 않음). 계산은 코드가 하고, 사람 승인 전에는 계산하지 않습니다.")
 
 if S.gone:
     st.info(S.err or core.GONE_MESSAGE)
@@ -156,6 +227,18 @@ if S.pending:
 
 # ------------------------------------------------------------ 1. 입력
 with st.expander("1. 입력 — 준비된 합성 사례 또는 내 문서 올리기", expanded=view is None):
+    off = not CS["ok"]                                  # Claude를 쓸 수 없으면 선택 칸 전체가 잠긴다(라디오는 한 항목만 끌 수 없음)
+    choice = st.radio("읽기 방식", [RULES_OPT, CLAUDE_OPT], key="reader_choice", horizontal=True, disabled=busy or off,
+                      format_func=lambda o: f"{o} — 사용 중" if off and o == RULES_OPT else (f"{o} — 꺼짐" if off else o))
+    if off:                                             # 잠긴 칸이 회색이라 규칙 판독까지 꺼진 것처럼 보이지 않게 진한 글씨로 한 줄
+        st.markdown("지금 읽기 방식: **규칙 판독**(사용 가능, API 호출 없음) · Claude로 읽기만 꺼져 있습니다.")
+    if CS["ok"]:
+        st.caption(f"Claude로 읽기: 모델 {CS['model_label']} · 이 방문 남은 실행 {CS['session_left']}/{CS['session_max']}회 · "
+                   f"서버 오늘 남은 실행 {CS['day_runs_left']}/{CS['day_runs_max']}회. 실행 1번에 보통 10~20초 걸리고, 읽는 동안 진행 상황을 보여 줍니다. "
+                   "LPA는 Claude가 읽고, 부속문서는 규칙과 Claude가 각각 읽어 대조합니다. 계산은 승인 뒤 Python이 합니다.")
+    else:
+        st.caption(show(CS["reason"]))
+    reader = "claude" if (choice == CLAUDE_OPT and CS["ok"]) else "rules"
     t_case, t_up = st.tabs(["준비된 합성 사례", "내 문서 올리기(합성 자료만)"])
     with t_case:
         st.caption("시연 순서: 장면 1 → 장면 2 → 장면 3. 각 사례는 고정된 투자자·의뢰 기간으로 실행합니다. 누를 때마다 새 작업으로 처음부터 시작합니다.")
@@ -166,7 +249,7 @@ with st.expander("1. 입력 — 준비된 합성 사례 또는 내 문서 올리
                                                                              f"{c['period'][0]} ~ {c['period'][1]}") + "</small>",
                        unsafe_allow_html=True)
             if b.button("이 사례로 새로 시작", key=f"start_{key}", disabled=busy):
-                ask("new_case", case=key)
+                ask("new_case", case=key, reader=reader)
     with t_up:
         st.caption("실제 계약서나 개인정보는 올리지 마세요. 아래 합성 예시 묶음을 내려받아 압축을 풀고 폴더별로 올려 볼 수 있습니다. "
                    f"예시의 투자자 이름: {core.LP_NAME} · 의뢰 기간 2026-01-01 ~ 2026-12-31")
@@ -174,7 +257,19 @@ with st.expander("1. 입력 — 준비된 합성 사례 또는 내 문서 올리
             st.download_button(f"예시 내려받기: {about}", core.example_zip(BASE, which), file_name=f"feeguard_example_{which}.zip",
                                mime="application/zip", key=f"example_{which}", disabled=busy)
         if st.button("업로드한 문서로 새 작업", key="new_upload", disabled=busy):
-            ask("new_upload")
+            ask("new_upload", reader=reader)
+
+with st.expander("저장된 실제 호출 결과 — B(2026-12-18), 합성 16개 펀드를 Opus 5.5·Sonnet 5.5로 한 번씩 실행한 기록"):
+    SL = core.saved_live()
+    st.caption("저장된 실제 호출 결과입니다(이 화면에서 새로 호출한 결과가 아님). 조건 승인은 스크립트 승인자(평가 모드)이며 사람의 승인이 아닙니다. "
+               "합성 사례 결과이며 실제 계약서 정확도·손실·업무시간 절감을 뜻하지 않습니다. 비용은 단가로 낸 추정값입니다.")
+    st.markdown(SL["metrics_md"].replace("~", "\\~") or "기록 파일을 찾지 못했습니다.")
+    st.markdown("**F13 장면(Opus 5.5)**  \n" + SL["f13_md"].replace("~", "\\~"))
+    s1, s2 = st.tabs(["F13 내부 검토 메모(한국어)", "F13 운용사 질의서 초안(영문, 발송 안 함)"])
+    with s1:
+        st.markdown(_smaller_headings(SL["review_md"]).replace("~", "\\~"))
+    with s2:
+        st.code(SL["letter_md"], language=None, wrap_lines=True)
 
 if view is None:
     if S.pending:
@@ -207,10 +302,13 @@ with right:
             st.markdown(f"**다음에 필요한 조치**  \n{show(ex['next'])}")
     elif not view.get("has_run"):
         st.info("계약 문서와 분기 보고서를 올리고 투자자·의뢰 기간을 넣은 뒤 [실행]을 누르세요." if view["case"] is None else view["next_step"])
+    if view["status"] == "claude_hold":                 # W: Claude 판독 보류 — 규칙 결과로 바꾸지 않고 사람이 고른다
+        st.warning(show(f"Claude 판독 보류 — {view['claude_hold']}. 계산하지 않았고, 규칙 판독 결과로 자동으로 바꾸지 않았습니다."))
+        _retry_buttons(busy)
 
     # ---------------------------------------------------- 업로드 작업: 파일 올리기 · 실행
     upload_job = view["case"] is None
-    if upload_job and view["status"] not in ("done", "rejected"):
+    if upload_job and view["status"] not in ("done", "rejected", "claude_hold"):
         with st.container(border=True):
             if view.get("fund_id"):
                 st.caption(f"계약서 머리말에서 읽은 펀드 ID: {view['fund_id']}" + (" (읽지 못해 임시 이름 사용)" if view["fund_id"] == "UPLOAD" else ""))
@@ -233,7 +331,23 @@ with right:
                 rows.append({"조건": FIELD_KO.get(f, f), "값": field_value(f, e.get("value")), "적용 시작": e.get("from") or "",
                              "근거 문서": f"{e.get('doc')} {e.get('section') or ''}".strip(), "종류": kind_ko(e.get("kind")),
                              "원문 인용": e.get("quote")})
-        st.dataframe(rows, hide_index=True, width="stretch")
+        rr = view.get("reader_rows") or []
+        if view.get("reader") == "claude" and len(rr) == len(rows):      # W: Claude 작업에만 '읽은 주체'·'원문 대조' 열
+            for row, r in zip(rows, rr):
+                row["읽은 주체"], row["원문 대조"] = r["who"], r["check"]
+        st.dataframe(rows, hide_index=True, width="stretch", column_config=COND_COLS)   # 열 너비만 정함(표 내용·순서는 그대로)
+        if view.get("reader") == "claude":
+            st.caption(show(f"읽기 방식: Claude({view.get('claude_model')})로 읽기 · 이번 실행의 Claude 호출 {view.get('claude_calls') or 0}회. "
+                            "조건표에는 코드의 원문 대조(인용이 원문·그 조항에 있는지, 인용 속 숫자가 값과 같은지)를 통과한 값만 들어갑니다."))
+            dropped = [e for e in view.get("events") or [] if e.get("stage") == "verify" and "폐기" in str(e.get("msg"))]
+            if dropped:
+                with st.expander(f"원문 대조에서 버린 값 {len(dropped)}건"):
+                    st.markdown("  \n".join(f"- {show(e.get('msg'))}" for e in dropped))
+            if view.get("crosschecks"):
+                _crosscheck_panel(view)
+            if view.get("crosscheck_error"):
+                st.warning("부속문서의 Claude 판독을 받지 못했습니다(호출 실패·시간 초과·상한). 이 보류는 메모나 승인으로 풀 수 없습니다.")
+                _retry_buttons(busy)
         if p.get("notes"):
             with st.expander("적용 조건 결정 메모"):
                 st.markdown("  \n".join(f"- {show(n)}" for n in p["notes"]))
@@ -255,7 +369,7 @@ with right:
             approver = st.text_input("승인자 이름(본인 인증이 아님)", value="시연 승인자", disabled=busy)
             kind = st.radio("결정", ["승인", "보류(운용사 자료 요청)", "반려"], horizontal=True, disabled=busy)
             notes, mfn_in = {}, {}
-            for i in blockers:
+            for k_i, i in enumerate(blockers):
                 if i.get("concept") == "mfn":
                     st.markdown(f"**MFN 판단** — {show(i['message'][:120])}")
                     if not view.get("evidence_files"):
@@ -268,7 +382,10 @@ with right:
                     qt = st.text_area("원문 인용(근거 파일의 문장 그대로)", key=f"mfn_q_{i['id']}", disabled=busy)
                     mfn_in[i["id"]] = (ex_, fl, pg, sec, qt)
                 else:
-                    notes[i["id"]] = st.text_input(f"판단 보류 해소 근거 — {i['message'][:60]}…", key=f"note_{i['id']}", disabled=busy)
+                    # 같은 번호의 판단 보류가 여러 개일 수 있다(예: F13 규칙 판독의 '못 읽은 LPA 항목' 9개) → 입력칸 이름에 순번을 붙이고,
+                    # 같은 번호의 메모는 ' / '로 이어 한 번에 넘긴다(번호가 하나뿐이면 지금까지와 같은 값)
+                    n_ = st.text_input(f"판단 보류 해소 근거 — {i['message'][:60]}…", key=f"note_{k_i}_{i['id']}", disabled=busy)
+                    notes[i["id"]] = " / ".join(x for x in (notes.get(i["id"], ""), n_) if x.strip())
             st.markdown("**조건 값 수정(선택)** — 원문과 다른 값으로 바꾸려면 사유와 확인이 필요합니다.")
             fields = ["(수정 안 함)"] + list(FIELD_KO)
             ef = st.selectbox("수정할 조건", fields, format_func=lambda f: FIELD_KO.get(f, f), disabled=busy)
@@ -310,8 +427,21 @@ with right:
             dl = core.diagnosis_lines(q)
             if dl:
                 st.caption("  \n".join(show(x) for x in dl))
+            el = core.evidence_lines(q)                    # C: 그 분기 계산에 적용된 조항(원문 그대로)
+            if el:
+                st.caption("  \n".join(show(x) for x in el))
             for x in q["integrity"]:
                 st.caption("보고서 산식 점검: " + show(x))
+        for c in view.get("carries") or []:                # 분배가 있을 때만(성과보수)
+            st.markdown(f"**성과보수(분배일 {c['date']})** " + ("— 확인 필요" if c["flag"] or c["history_flag"] else "— 재계산과 일치") +
+                        f"  \n운용사 성과보수 청구 {money(c['billed'])} · 재계산 {money(c['expected'])} · 차이 **{money(c['diff'])}**")
+            dl = core.diagnosis_lines(c)
+            if dl:
+                st.caption("  \n".join(show(x) for x in dl))
+            if c["evidence"]:
+                st.caption("  \n".join(show(x) for x in c["evidence"]))
+            if c["history_flag"]:
+                st.caption("과거 분배 이력이 모델과 다릅니다(별도 확인 항목).")
         jb = sm.get("judgment_basis") or {}
         if jb:
             st.markdown("**판단 출처**: " + " · ".join(f"{k} {v}건" for k, v in jb.items()))

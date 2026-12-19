@@ -59,6 +59,20 @@ def kind_ko(k) -> str:
     return KIND_KO.get(str(k), "" if k is None else str(k))
 
 
+MODEL_KO = {"claude-opus-5-5": "Opus 5.5", "claude-sonnet-5-5": "Sonnet 5.5"}
+
+
+def reader_label(name) -> str:
+    """W: 추출기 이름 → 화면의 '읽은 주체'. 'claude:claude-opus-5-5' → 'Claude(Opus 5.5)', 규칙 추출기 → '규칙'."""
+    s = str(name or "")
+    if s.startswith("claude:"):
+        m = s.split(":", 1)[1]
+        return f"Claude({MODEL_KO.get(m, m)})"
+    if s.startswith("offline-rules"):
+        return "규칙"
+    return s or "기록 없음"
+
+
 def value_from_screen(f, shown: str) -> str:
     """값 수정 칸의 화면 값 → 엔진에 넘길 값(한국어 선택지는 원래 영어 코드로, 비율은 %를 뺀 소수로)."""
     s = str(shown or "").strip()

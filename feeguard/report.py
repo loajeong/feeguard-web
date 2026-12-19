@@ -10,8 +10,9 @@
 """
 from __future__ import annotations
 
+from . import evidence as EV
 from .money import D, money, usd
-from .terms import FIELD_KO
+from .terms import FIELD_KO, show_value
 
 EN = {
     "basis_switch_missed": "the fee continued to be charged on Capital Commitment after the end of the Investment Period",
@@ -68,9 +69,9 @@ def judgments(s) -> list[dict]:
     for e in ap.get("edits") or []:
         f = e.get("field")
         out.append({"basis": e.get("basis") or REVIEWER, "path": e.get("path") or "예전 기록(경로 기록 없음)", "counted": True,
-                    "ko": f"{FIELD_KO.get(f, f)}: 승인자 입력값 {e.get('new')} (문서 값 {e.get('old') if e.get('old') is not None else '없음'}) "
+                    "ko": f"{FIELD_KO.get(f, f)}: 승인자 입력값 {show_value(f, e.get('new'))} (문서 값 {show_value(f, e.get('old'))}) "
                           f"— 사유: {e.get('reason')}",
-                    "en": f"{FIELD_EN.get(f, f)}: value entered by the reviewer ({e.get('new')}), not taken from the documents"})
+                    "en": f"{FIELD_EN.get(f, f)}: value entered by the reviewer ({show_value(f, e.get('new'))}), not taken from the documents"})
     for r in ap.get("resolutions") or []:
         iid, note, basis, path = r.get("issue_id"), str(r.get("note") or ""), r.get("basis"), r.get("path")
         if not basis:
@@ -133,6 +134,27 @@ def scope_view(s) -> dict:
             "expected_quarters": sc.get("expected_quarters"),
             "label": f"의뢰 범위 {sc['period_start']}~{sc['period_end']} ({_qrange(sc.get('expected_quarters') or [])}) · "
                      f"실제 검사 분기 {_qrange(checked) or '없음'}"}
+
+
+def _investor_shown(s):
+    """(비교용 소문자 값, 보고서에 적힌 표기). 보고서 명의가 검토 대상과 같은 투자자·클래스일 때만 그 표기를 쓴다(C, 표시 전용)."""
+    from .resolve import match_party
+    inv = s.get("investor") or ""
+    for x in s.get("statements") or []:
+        name = ((x.get("identity") or {}).get("investor") or "").strip()
+        if inv and name and match_party(name, inv) == "same":
+            return inv, name
+    return inv, inv
+
+
+def _ev_lines(items, indent) -> list[str]:
+    return [f"{indent}- {EV.ko_line(x)}" for x in items] or [f"{indent}- 근거 조항 없음(이 계산에 쓰인 해당 조건이 없음)"]
+
+
+def _ev_en(items, head) -> str:
+    if not items:
+        return ""
+    return f"\n   {head}:" + "".join(f"\n   - {EV.en_line(x)}" for x in items)
 
 
 def build(s) -> dict:
@@ -198,11 +220,13 @@ def build(s) -> dict:
                  "건별 표 참조. 순합이 0이어도 개별 차이는 확인 대상이며, 차이의 절댓값 합은 손실액이 아님 |")
     L += ["", f"가정: 첫 분기 기초 이월 잔액({usd(led['opening_cf_assumed'])})과 보고서의 투자잔액·투자 변동은 운용사 보고서 값을 사실로 사용.",
           "기준수익률 복리는 (1+h)^(경과일/365) 관행으로 계산. 분배마다 그 분배일까지의 납입만 계산에 사용.", "", "## 적용 조건 결정 메모", ""]
-    L += [f"- {n}" for n in s["resolution"]["notes"]]
+    inv_key, inv_name = _investor_shown(s)                   # C: 메모에는 비교용 소문자 값 대신 보고서 표기
+    shown = (lambda t: t.replace(f"'{inv_key}'", f"'{inv_name}'")) if inv_key and inv_name != inv_key else (lambda t: t)
+    L += [f"- {shown(n)}" for n in s["resolution"]["notes"]]
     exc = s["resolution"].get("excluded_documents") or []
     if exc:                                                  # v3.4: 대상이 다른 서신은 적용하지 않았다는 사실과 이유
         L += ["", "## 적용하지 않은 문서 (검토 대상이 아님)", "", "| 문서 | 수신인 | 이유 |", "|---|---|---|"]
-        L += [f"| {e['doc']} | {e['addressee']} | {e['reason']} → 조건표에 넣지 않음 |" for e in exc]
+        L += [f"| {e['doc']} | {e['addressee']} | {shown(e['reason'])} → 조건표에 넣지 않음 |" for e in exc]
         L.append("이 서신이 검토 대상에게도 적용돼야 한다면, 검토 대상을 수신인으로 하는 서신을 받아 다시 실행.")
     mfn = [r for r in ap.get("resolutions") or [] if r.get("mfn_exercised") and isinstance(r.get("evidence"), dict)]
     if mfn:                                                  # v3.4: MFN 근거를 대상·펀드·확인일·증명 기간에 연결해 보여 준다
@@ -234,11 +258,17 @@ def build(s) -> dict:
                      "그 수정값과 같은 판단이라 한 번만 세고, 변경계약 확인 상태(의뢰 입력)는 질의서 대상이 아니라 세지 않음.")
     if ap["edits"] or ap["resolutions"]:
         L += ["", "## 승인자 수정·판단 기록", ""]
-        L += [f"- {FIELD_KO[e['field']]}: {e['old']} → {e['new']} (사유: {e['reason']})"
-              + (f" ※ 원문 값을 승인자가 덮어씀: {e['overrides_source']['doc']} {e['overrides_source']['section']} 값 {e['overrides_source']['value']}"
+        L += [f"- {FIELD_KO[e['field']]}: {show_value(e['field'], e['old'])} → {show_value(e['field'], e['new'])} (사유: {e['reason']})"
+              + (f" ※ 원문 값을 승인자가 덮어씀: {e['overrides_source']['doc']} {e['overrides_source']['section']} 값 "
+                 f"{show_value(e['field'], e['overrides_source']['value'])}"
                  if e.get("overrides_source") else "") for e in ap["edits"]]
         L += [f"- 해소: {r['issue_id']} — {r['note']} [출처: {r.get('basis') or UNRECORDED}"
               + (f" · {r['path']}" if r.get("path") else "") + "]" for r in ap["resolutions"]]
+    # C: 원인마다 근거 조항 — 그 분기(분배일) 계산에 실제로 적용된 조건표 항목만(evidence.py). 원인 미상·산식 오류에는 붙이지 않음
+    tl = ap.get("timeline") or {}
+    qinfo = {x["quarter"]["period"]: x["quarter"] for x in s["statements"]}
+    qev = lambda q, c: EV.quarter_evidence(tl, qinfo[q["period"]], c["hypotheses"]) if q["period"] in qinfo else []
+    cev = lambda cr, c: EV.carry_evidence(tl, EV.carry_dates(cr), c["hypotheses"])
     L += ["", "## 분기별 내부 검토", ""]
     for q in res["quarters"]:
         if not q["flag"] and not q["integrity"]:
@@ -250,14 +280,21 @@ def build(s) -> dict:
         for i in q["integrity"]:
             L.append(f"- 보고서 자체 산식 점검: {i}")
         dg = q["diagnosis"]
+        if q["integrity"] and dg["status"] == "ok":
+            L.append("- 보고서 숫자끼리의 산식 문제 — 계약 조항과 무관(근거 조항 없음)")
         if dg["status"] == "explained":
             c = dg["candidates"][0]
-            L.append(f"- 원인 후보(금액 재현됨, 확정 아님): {' + '.join(c['ko'])} — 관련 조건 {', '.join(FIELD_KO.get(k, k) for k in c['clause_keys'])}")
+            L.append(f"- 원인 후보(금액 재현됨, 확정 아님): {' + '.join(c['ko'])}")
+            L.append("  - 근거(이 분기 계산에 적용된 조항):")
+            L += _ev_lines(qev(q, c), "    ")
         elif dg["status"] == "ambiguous":
             L.append(f"- 원인 확정 불가: 아래 {len(dg['candidates'])}개 설명이 모두 청구액을 정확히 재현 → 운용사에 어느 쪽인지 확인 요청")
-            L += [f"  - {' + '.join(c['ko'])}" for c in dg["candidates"]]
+            for k, c in enumerate(dg["candidates"], 1):
+                L.append(f"  - 후보 {k}: {' + '.join(c['ko'])} — 근거(이 분기 계산에 적용된 조항):")
+                L += _ev_lines(qev(q, c), "    ")
         elif dg["status"] == "unexplained":
-            L.append("- 원인 미상: 진단 가설로 재현되지 않음 → 담당자 검토, 운용사에 상세 계산 요청")
+            L.append("- 원인 미상: 진단 가설로 재현되지 않음 → 담당자 검토, 운용사에 상세 계산 요청 "
+                     "(재현되는 설명이 없어 근거 조항을 붙이지 않음)")
     for c in carries:
         L += ["", f"### 성과보수(누적 워터폴) — {c['date']} 분배 ({c.get('period', '')} 보고서)",
               f"- 분배 {usd(c['gross'])}: 청구 {usd(c['billed'])} / 재계산 {usd(c['expected']['gp_carry'])} → 차이 {usd(c['diff'])}"
@@ -265,10 +302,15 @@ def build(s) -> dict:
         if c["flag"]:
             if c["status"] == "explained":
                 L.append(f"- 원인 후보(재현됨): {c['candidates'][0]['ko'][0]}")
+                L.append("  - 근거(분배일 계산에 적용된 조항):")
+                L += _ev_lines(cev(c, c["candidates"][0]), "    ")
             elif c["status"] == "ambiguous":
                 L.append("- 원인 확정 불가: " + " / ".join(x["ko"][0] for x in c["candidates"]))
+                for k, x in enumerate(c["candidates"], 1):
+                    L.append(f"  - 후보 {k}: {x['ko'][0]} — 근거(분배일 계산에 적용된 조항):")
+                    L += _ev_lines(cev(c, x), "    ")
             else:
-                L.append("- 원인 미상 → 사람 검토")
+                L.append("- 원인 미상 → 사람 검토 (재현되는 설명이 없어 근거 조항을 붙이지 않음)")
         for h in c["history"]:
             if h.get("checked_separately"):
                 L.append(f"- 과거 분배 {h['date']}: 이번 검토 기간에 따로 검사한 분배(과거 이력 장부에서 제외)")
@@ -297,8 +339,11 @@ def build(s) -> dict:
         dg = q["diagnosis"]
         if dg["status"] == "explained":
             txt += f"\n   Our recalculation reproduces your figure exactly if {_cands_en(dg['candidates'])[0]}. Please confirm the basis applied."
+            txt += _ev_en(qev(q, dg["candidates"][0]), "Provision(s) applied in our recalculation")
         elif dg["status"] == "ambiguous":
             txt += "\n   Our recalculation reproduces your figure under each of the following assumptions: " + "; OR ".join(_cands_en(dg["candidates"])) + ". Please confirm which basis was applied."
+            for k, (c, en) in enumerate(zip(dg["candidates"], _cands_en(dg["candidates"])), 1):
+                txt += _ev_en(qev(q, c), f"Provision(s) applied in our recalculation under assumption ({k}) that {en}")
         elif dg["status"] == "unexplained":
             txt += "\n   We were unable to reconcile this difference. Please provide the detailed fee calculation."
         elif q["integrity"]:
@@ -309,6 +354,11 @@ def build(s) -> dict:
              f"{usd(c['expected']['gp_carry'])} (difference {usd(c['diff'])}).")
         t += ("\n   Your figure is reproduced if " + "; OR ".join(_cands_en(c["candidates"])) + ". Please provide the waterfall calculation."
               if c["candidates"] else "\n   Please provide the waterfall calculation.")
+        if len(c["candidates"]) == 1:
+            t += _ev_en(cev(c, c["candidates"][0]), "Provision(s) applied in our recalculation")
+        elif len(c["candidates"]) > 1:
+            for k, (x, en) in enumerate(zip(c["candidates"], _cands_en(c["candidates"])), 1):
+                t += _ev_en(cev(c, x), f"Provision(s) applied in our recalculation under assumption ({k}) that {en}")
         items.append(t)
     if hist_f:
         items.append("Prior distributions: carried interest actually paid differs from our recalculation for the following distribution(s): "
