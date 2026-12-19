@@ -69,8 +69,27 @@ def _progress():
     def cb(msg):
         if "s" not in box:
             box["s"] = st.status("Claude로 읽는 중…", expanded=True)
-        box["s"].write(show(msg))
+        easy = plain.say(msg)                          # P: 쉬운 말(진행 칸은 이미 펼침 칸이라 원래 문장은 캡션으로)
+        box["s"].write(show(easy))
+        if easy != msg:
+            box["s"].caption("원래 문장: " + show(msg))
     return cb, box
+
+
+def _orig(lines, what):
+    """P: 쉬운 말로 바꿔 보여 준 줄들의 원래 문장(엔진 원문)을 '원래 문장 보기' 펼침 칸 하나에 순서대로 모은다.
+    펼침 칸 안에서는 부르지 않는다(Streamlit은 펼침 칸 안에 펼침 칸을 넣을 수 없음) — 그곳은 _orig_caption."""
+    lines = [str(x) for x in lines if x is not None and str(x).strip()]
+    if lines:
+        with st.expander(f"원래 문장 보기 — {what}({len(lines)}줄)"):
+            st.markdown("  \n".join(show(x) for x in lines))
+
+
+def _orig_caption(lines):
+    """P: 이미 펼침 칸 안인 곳의 원래 문장(새 펼침 칸 없이 캡션 하나)."""
+    lines = [str(x) for x in lines if x is not None and str(x).strip()]
+    if lines:
+        st.caption("원래 문장: " + "  \n".join(show(x) for x in lines))
 
 
 def _execute(p: dict):
@@ -152,27 +171,19 @@ def _retry_buttons(busy):
     if b.button(f"Claude로 다시 시도(이 방문 남은 {CS['session_left']}회)", key="retry_claude", disabled=busy or not CS["ok"]):
         ask("retry", reader="claude")
     if not CS["ok"]:
-        st.caption(show(CS["reason"]))
+        st.caption(show(plain.say(CS["reason"])))
 
 
 def _crosscheck_panel(view):
-    """W: 부속문서마다 규칙 판독 ↔ Claude 판독 대조 결과(같음·다름·받지 않음·제안값·오류)."""
-    st.markdown("**부속문서 대조(규칙 판독 ↔ Claude 판독)** — 같을 때만 진행합니다. 제안값은 확정이 아니며 자동으로 입력하지 않습니다.")
+    """W: 부속문서마다 규칙 판독 ↔ Claude 판독 대조 결과(같음·다름·받지 않음·참고용 값·오류).
+    P: 쉬운 문장으로 보여 주고, 원래 문장은 칸 아래 '원래 문장 보기' 펼침 칸 하나에 모은다."""
+    st.markdown("**부속문서 맞춰 보기(규칙이 읽은 값 ↔ Claude가 읽은 값)** — 같을 때만 진행합니다. 참고용 값은 확정이 아니며 자동으로 넣지 않습니다.")
+    origs = []
     for c in view.get("crosschecks") or []:
-        lines = [f"**{c['doc']}**: {c['status_ko']}"]
-        for d in c.get("diffs") or []:
-            lines.append(f"- {d['label']}: 규칙 {d['rule']} / Claude {d['claude']}" + (f" — 원문 \"{d['quote']}\"" if d.get("quote") else ""))
-        for r in c.get("rejected") or []:
-            v = r.get("value")
-            v = field_value(r["field"], v) if r.get("field") in FIELD_KO and v is not None else v
-            lines.append(f"- 받지 않음(원문 대조 실패): Claude 값 {'' if v is None else v} — {r.get('reason')}")
-        for p in c.get("proposals") or []:
-            when = f" ({p['from']}부터)" if p.get("from") else ""
-            lines.append(f"- 제안값(확정 아님, 자동 입력 안 함): {FIELD_KO.get(p['field'], p['field'])} {field_value(p['field'], p['value'])}{when}"
-                         f" — Claude 판독, 원문 대조 통과 — 원문 \"{p['quote']}\" ({c['doc']} §{p.get('section')}, {p.get('page')}쪽)")
-        if c.get("error"):
-            lines.append(f"- 오류: {c['error']} → 대조할 수 없어 계산 보류")
-        (st.info if c["status"] == "agree" else st.warning)(show("  \n".join(lines)))
+        pairs = plain.crosscheck_lines(c)
+        (st.info if c["status"] == "agree" else st.warning)(show("  \n".join(e for e, _ in pairs)))
+        origs += [o for _, o in pairs]
+    _orig(origs, "부속문서 맞춰 보기")
 
 
 def _inputs_form(key, view, label):
@@ -225,15 +236,21 @@ if S.gone:
     if st.button("다시 시작", key="restart", disabled=busy):
         _restart()
         st.rerun()
+_top_orig = []                      # P: 맨 위 안내 줄의 원래 문장(바꿨을 때만)
 if S.err and not S.gone:
-    st.error(show(S.err))
+    st.error(show(plain.say(S.err)))
+    if plain.say(S.err) != S.err:
+        _top_orig.append(S.err)
 if S.msg:                           # 초록색은 완료일 때만. 자료 대기·보류·중단·반려는 노란색, 그 밖의 안내는 파란색
     box = (st.success if S.msg.startswith("완료") else
            st.warning if S.msg.startswith(("자료 대기", "상태:", "반려")) or "펀드 ID가" in S.msg else st.info)
-    msg = S.msg
-    if msg.startswith("완료"):                     # 엔진의 완료 문구(상태 이름 나열)를 쉬운 말로. 원래 상태 이름은 결과의 '자세히' 칸에 그대로
+    msg = plain.say(S.msg)
+    if S.msg.startswith("완료"):                   # 엔진의 완료 문구(상태 이름 나열)를 쉬운 말로. 원래 상태 이름은 결과의 '자세히' 칸에 그대로
         msg = "완료 — 검사가 끝났습니다. 아래 '3. 결과'에서 확인하세요(결과와 질의서는 초안)."
+    elif msg != S.msg:
+        _top_orig.append(S.msg)
     box(show(msg))
+_orig(_top_orig, "맨 위 안내")
 if S.pending:
     st.info("실행 중입니다. 끝날 때까지 버튼과 입력칸이 잠깁니다…")
 
@@ -251,8 +268,8 @@ with st.expander("1. 시작 — 사례를 고르거나 내 문서 올리기", ex
                    f"서버 전체 오늘 남은 횟수 {CS['day_runs_left']}/{CS['day_runs_max']}회. 한 번에 보통 10~20초 걸리고, 읽는 동안 진행 상황을 보여 줍니다. "
                    "본계약은 Claude가 읽고, 부속문서(변경계약·사이드레터·통지)는 규칙과 Claude가 각각 읽어 서로 맞춰 봅니다. 계산은 승인 뒤 프로그램이 합니다.")
     else:
-        st.caption(show(CS["reason"]))
-    reader = "claude" if (choice == CLAUDE_OPT and CS["ok"]) else "rules"
+        st.caption(show(plain.say(CS["reason"])))
+    reader ="claude" if (choice == CLAUDE_OPT and CS["ok"]) else "rules"
     t_case, t_all, t_up = st.tabs(["시연 장면(추천 순서)", "합성 펀드 16개 전체", "내 문서 올리기(합성 자료만)"])
     with t_all:
         st.caption("시험용으로 만든 가짜 펀드 16개입니다. 펀드마다 일부러 심어 둔 실수가 있고(정답을 알고 있음), 프로그램이 그것을 찾아내는지 볼 수 있습니다. "
@@ -312,9 +329,13 @@ with left:
     st.caption("에이전트가 어떤 순서로 무엇을 했는지 보여 줍니다: 계획 → 자료 읽기 → 계약 조건 뽑기 → 원문과 맞춰 보기 → 사람 승인 → 계산 → "
                "청구액과 비교 → 원인 찾기 → 보고서 작성. ✅ 확인됨 · ⚠️ 차이·주의 · ⛔ 멈춤. 단계가 끝난 뒤 한 번에 표시하며, 지난 검사 기록도 남겨 둡니다.")
     lv = {"✓": "✅", "✗": "⛔", "!": "⚠️"}
-    for e in view.get("events") or []:
+    evs = view.get("events") or []
+    for e in evs:                                       # P: 도구 이름·문장은 쉬운 말로, 원래 문장은 아래 펼침 칸 하나에
         st.markdown(f"{lv.get(e.get('level'), '•')} `{e.get('t')}` **{plain.stage_ko(e.get('stage'))}** "
-                    f"· {e.get('tool')}  \n{show(e.get('msg'))}")     # 올린 문서 글자가 섞일 수 있어 HTML은 쓰지 않는다
+                    f"· {plain.tool_ko(e.get('tool'))}  \n{show(plain.say(e.get('msg')))}")   # 올린 문서 글자가 섞일 수 있어 HTML은 쓰지 않는다
+    if evs:
+        with st.expander(f"원래 문장 보기 — 작업 기록 전체({len(evs)}줄, 프로그램이 남긴 문장 그대로)"):
+            st.markdown("  \n".join(f"`{e.get('t')}` {e.get('tool')} · " + show(e.get("msg")) for e in evs))
 
 with right:
     st.markdown(f"#### {view['case_title']}")
@@ -330,13 +351,16 @@ with right:
     if ex:
         with st.expander(f"자세히: 상태 표시와 판단 근거 — 상태: {view['status_label']}"):
             st.markdown(f"상태: **{view['status_label']}**")
-            st.markdown("**적용한 근거**  \n" + "  \n".join(f"- {show(b)}" for b in ex["basis"]))
-            st.markdown(f"**판정 이유**  \n{show(ex['reason'])}")
-            st.markdown(f"**다음에 필요한 조치**  \n{show(ex['next'])}")
+            st.markdown("**적용한 근거**  \n" + "  \n".join(f"- {show(plain.say(b))}" for b in ex["basis"]))
+            st.markdown(f"**판정 이유**  \n{show(plain.say(ex['reason']))}")
+            st.markdown(f"**다음에 필요한 조치**  \n{show(plain.say(ex['next']))}")
+            _orig_caption([x for x in list(ex["basis"]) + [ex["reason"], ex["next"]] if plain.say(x) != x])   # 이미 펼침 칸 안 → 캡션
     elif not view.get("has_run"):
-        st.info("계약 문서와 분기 보고서를 올리고 투자자·의뢰 기간을 넣은 뒤 [실행]을 누르세요." if view["case"] is None else view["next_step"])
+        st.info("계약 문서와 분기 보고서를 올리고 투자자·의뢰 기간을 넣은 뒤 [실행]을 누르세요." if view["case"] is None else plain.say(view["next_step"]))
     if view["status"] == "claude_hold":                 # W: Claude 판독 보류 — 규칙 결과로 바꾸지 않고 사람이 고른다
-        st.warning(show(f"Claude 판독 보류 — {view['claude_hold']}. 계산하지 않았고, 규칙 판독 결과로 자동으로 바꾸지 않았습니다."))
+        hb = f"Claude 판독 보류 — {view['claude_hold']}. 계산하지 않았고, 규칙 판독 결과로 자동으로 바꾸지 않았습니다."
+        st.warning(show(plain.say(hb)))
+        _orig([hb] if plain.say(hb) != hb else [], "Claude 판독 보류")
         _retry_buttons(busy)
 
     # ---------------------------------------------------- 업로드 작업: 파일 올리기 · 실행
@@ -360,7 +384,10 @@ with right:
                    "근거를 적거나 '보류'를 골라 운용사에 자료를 요청합니다.")
         sc = p.get("review_scope") or {}
         if sc.get("label"):
-            st.caption(show("검토 범위: " + sc["label"]))
+            easy = plain.say(sc["label"])                # 바꾼 문장은 '검토 범위 …'로 시작한다
+            st.caption(show(easy if easy != sc["label"] else "검토 범위: " + sc["label"]))
+            if easy != sc["label"]:
+                st.caption("원래 문장: " + show("검토 범위: " + sc["label"]))
         rows = []
         for f, entries in (p.get("timeline") or {}).items():
             for e in entries:
@@ -370,15 +397,16 @@ with right:
         rr = view.get("reader_rows") or []
         if view.get("reader") == "claude" and len(rr) == len(rows):      # W: Claude 작업에만 '읽은 주체'·'원문 대조' 열
             for row, r in zip(rows, rr):
-                row["읽은 주체"], row["원문 대조"] = r["who"], r["check"]
+                row["읽은 주체"], row["원문 대조"] = plain.say(r["who"]), plain.say(r["check"])   # P: 표 칸도 쉬운 말(틀에 없으면 그대로)
         st.dataframe(rows, hide_index=True, width="stretch", column_config=COND_COLS)   # 열 너비만 정함(표 내용·순서는 그대로)
         if view.get("reader") == "claude":
             st.caption(show(f"읽기 방식: Claude({view.get('claude_model')})로 읽기 · 이번 실행의 Claude 호출 {view.get('claude_calls') or 0}회. "
-                            "조건표에는 코드의 원문 대조(인용이 원문·그 조항에 있는지, 인용 속 숫자가 값과 같은지)를 통과한 값만 들어갑니다."))
+                            "조건표에는 프로그램이 계약서 원문과 맞춰 본 값(옮겨 적은 문장이 계약서·그 조항에 있는지, 문장 속 숫자가 값과 같은지)만 들어갑니다."))
             dropped = [e for e in view.get("events") or [] if e.get("stage") == "verify" and "폐기" in str(e.get("msg"))]
             if dropped:
-                with st.expander(f"원문 대조에서 버린 값 {len(dropped)}건"):
-                    st.markdown("  \n".join(f"- {show(e.get('msg'))}" for e in dropped))
+                with st.expander(f"원문과 맞지 않아 버린 값 {len(dropped)}건"):
+                    st.markdown("  \n".join(f"- {show(plain.say(e.get('msg')))}" for e in dropped))
+                    _orig_caption([e.get("msg") for e in dropped])            # 이미 펼침 칸 안 → 캡션
             if view.get("crosschecks"):
                 _crosscheck_panel(view)
             if view.get("crosscheck_error"):
@@ -386,18 +414,28 @@ with right:
                 _retry_buttons(busy)
         if p.get("notes"):
             with st.expander("적용 조건 결정 메모"):
-                st.markdown("  \n".join(f"- {show(n)}" for n in p["notes"]))
+                st.markdown("  \n".join(f"- {show(plain.say(n))}" for n in p["notes"]))
+                _orig_caption([n for n in p["notes"] if plain.say(n) != n])   # 이미 펼침 칸 안 → 캡션
+        # P: 적용하지 않은 문서·판단 보류·경고·지난번 입력 오류는 쉬운 말로, 원래 문장은 아래 펼침 칸 하나에
+        hold_orig = []
         for e in p.get("excluded_documents") or []:
-            st.warning(show(f"적용하지 않은 문서: {e.get('doc')} — {e.get('reason')}"))
+            raw = f"적용하지 않은 문서: {e.get('doc')} — {e.get('reason')}"
+            st.warning(show(plain.say(raw)))
+            hold_orig.append(raw)
         issues = p.get("issues") or []
         blockers = [i for i in issues if i.get("level") == "blocker"]
         for i in issues:
-            (st.error if i.get("level") == "blocker" else st.warning)(show(("판단 보류: " if i.get("level") == "blocker" else "경고: ") + i["message"]))
+            raw = ("판단 보류: " if i.get("level") == "blocker" else "경고: ") + i["message"]
+            (st.error if i.get("level") == "blocker" else st.warning)(show(plain.say(raw)))
+            hold_orig.append(raw)
         for e in p.get("errors") or []:
-            st.error(show(f"이전 입력 오류(엔진이 받지 않음): {e}"))
+            raw = f"이전 입력 오류(엔진이 받지 않음): {e}"
+            st.error(show(plain.say(raw)))
+            hold_orig.append(raw)
+        _orig(hold_orig, "적용하지 않은 문서·판단 보류·입력 오류")
         mfn = [i for i in blockers if i.get("concept") == "mfn"]
         if mfn and view.get("evidence_texts"):
-            with st.expander("올린 MFN 근거 자료의 내용(원문 인용을 여기서 그대로 옮겨 적으세요)"):
+            with st.expander("올린 권리 행사 확인 자료의 내용(계약서 문장을 여기서 그대로 옮겨 적으세요)"):
                 for name, text in view["evidence_texts"].items():
                     st.markdown(f"**{name}**")
                     st.code(text, language=None, wrap_lines=True)
@@ -407,9 +445,9 @@ with right:
             notes, mfn_in = {}, {}
             for k_i, i in enumerate(blockers):
                 if i.get("concept") == "mfn":
-                    st.markdown(f"**MFN 판단** — {show(i['message'][:120])}")
-                    if not view.get("evidence_files"):
-                        st.caption("MFN 근거 자료가 아직 없습니다. 위 [파일 올리기]의 'MFN 근거 자료'에 먼저 올려 주세요.")
+                    st.markdown(f"**'다른 투자자의 더 좋은 조건을 고를 권리'를 썼는지 판단** — {show(plain.say(i['message'])[:120])}")
+                    if not view.get("evidence_files"):     # 'MFN 근거 자료'는 위 파일 올리기 칸의 이름(그대로)
+                        st.caption("권리를 썼는지 보여 주는 확인 자료가 아직 없습니다. 위 [파일 올리기]의 「MFN 근거 자료」 칸에 먼저 올려 주세요.")
                     ex_ = st.radio("행사 여부", ["선택 안 함", "행사 안 함", "행사함"], horizontal=True, key=f"mfn_ex_{i['id']}", disabled=busy)
                     fl = st.selectbox("근거 파일(이 작업에 올린 파일만)", view.get("evidence_files") or ["(없음)"], key=f"mfn_f_{i['id']}", disabled=busy)
                     c1, c2 = st.columns(2)
@@ -420,7 +458,7 @@ with right:
                 else:
                     # 같은 번호의 판단 보류가 여러 개일 수 있다(예: F13 규칙 판독의 '못 읽은 LPA 항목' 9개) → 입력칸 이름에 순번을 붙이고,
                     # 같은 번호의 메모는 ' / '로 이어 한 번에 넘긴다(번호가 하나뿐이면 지금까지와 같은 값)
-                    n_ = st.text_input(f"판단 보류 해소 근거 — {i['message'][:60]}…", key=f"note_{k_i}_{i['id']}", disabled=busy)
+                    n_ = st.text_input(f"판단 보류를 푸는 근거 — {plain.say(i['message'])[:60]}…",key=f"note_{k_i}_{i['id']}", disabled=busy)
                     notes[i["id"]] = " / ".join(x for x in (notes.get(i["id"], ""), n_) if x.strip())
             with st.expander("선택 사항: 조건 값 고치기 · 보류할 때 물을 질문 · 메모 (보통은 비워 두고 [결정 제출]만 누르면 됩니다)"):
                 st.markdown("**조건 값 수정(선택)** — 원문과 다른 값으로 바꾸려면 사유와 확인이 필요합니다.")
@@ -468,7 +506,9 @@ with right:
                 if el:
                     st.caption("  \n".join(show(x) for x in el))
                 for x in q["integrity"]:
-                    st.caption("보고서 안의 숫자끼리 점검: " + show(x))
+                    st.caption("보고서 안의 숫자끼리 점검: " + show(plain.say(x)))
+                    if plain.say(x) != x:
+                        st.caption("원래 문장: " + show(x))
         for c in view.get("carries") or []:                # 분배가 있을 때만(성과보수)
             st.markdown(show(plain.carry_line(c)))
             with st.expander(f"성과보수(분배일 {c['date']}) 숫자와 계약서 근거 자세히"):
@@ -505,7 +545,8 @@ with right:
                                else "자료가 바뀌었습니다 — 다시 검사해 주세요" if view.get("inputs_changed")
                                else "자료가 부족하거나 사람 확인이 필요합니다"))
         if view.get("stop_reason"):
-            st.warning(show(view["stop_reason"]))
+            st.warning(show(plain.say(view["stop_reason"])))
+            _orig([view["stop_reason"]] if plain.say(view["stop_reason"]) != view["stop_reason"] else [], "멈춘 이유")
         for m in view.get("missing") or []:
             st.markdown(show(f"- 필요한 자료: **{m['period']} 분기 보고서** ({m['start']} ~ {m['end']})"))
         if view.get("data_request"):
