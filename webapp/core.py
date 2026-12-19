@@ -38,6 +38,7 @@ from feeguard.evidence import carry_dates, carry_evidence, ko_line, quarter_evid
 from feeguard.synth import LP_NAME, _pdf, generate, write_mfn_evidence   # noqa: E402
 from feeguard.terms import FIELD_KO                      # noqa: E402
 from webapp import claude_read                           # noqa: E402  W: Claude로 읽기(키는 claude_read만 다룸)
+from webapp import plain                                 # noqa: E402  쉬운 말 안내(16개 펀드 설명)
 from webapp.display import reader_label                  # noqa: E402
 
 DEFAULT_BASE = Path(tempfile.gettempdir()) / "feeguard_web"
@@ -64,6 +65,11 @@ CASES = {
             "about": "계약서가 표 형식입니다. 규칙 판독으로는 표를 읽지 못해 사람 검토로 멈추고, Claude로 읽으면 끝까지 갑니다."},
 }
 CASE_ORDER = ["scene1", "scene2", "scene3", "f07", "f13"]
+# 합성 펀드 16개 전체(F01~F16)를 그대로 연간 검토하는 사례. 화면의 '16개 펀드 전체에서 고르기'에서 쓴다(위 시연 장면 순서에는 넣지 않음).
+FUND_IDS = [f"F{i:02d}" for i in range(1, 17)]
+for _fid in FUND_IDS:
+    CASES[f"fund_{_fid}"] = {"title": plain.fund_title(_fid), "fund": _fid, "investor": LP_NAME, "period": ANNUAL,
+                             "about": plain.fund_about(_fid)}
 READERS = ("rules", "claude")
 
 _HEX32 = re.compile(r"^[0-9a-f]{32}$")
@@ -910,7 +916,7 @@ EXAMPLES = {"F07": "F07 묶음(계약 문서·분기 보고서)", "F16": "F16 �
 
 def example_zip(base, which: str) -> bytes:
     """합성 예시 묶음(ZIP). 처음 부를 때 서버 임시 폴더에 만들고 이후 그대로 쓴다. 실제 계약서가 아님."""
-    if which not in EXAMPLES:
+    if which not in EXAMPLES and which not in FUND_IDS:     # 16개 합성 펀드 어느 것이든 내려받을 수 있다(F16은 MFN 확인서 포함)
         raise WebError("알 수 없는 예시입니다.")
     d = Path(base) / "_examples"
     p = d / f"{which}.zip"

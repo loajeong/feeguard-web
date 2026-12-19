@@ -24,7 +24,7 @@ if str(ROOT) not in sys.path:                     # `streamlit run webapp/app.py
 import streamlit as st                            # noqa: E402
 
 from feeguard.terms import FIELD_KO              # noqa: E402
-from webapp import core                           # noqa: E402
+from webapp import core, plain                    # noqa: E402
 from webapp.display import field_value, kind_ko, money, show, value_from_screen   # noqa: E402
 
 BASE = core.DEFAULT_BASE
@@ -203,13 +203,22 @@ if not CS["ok"] and S.get("reader_choice") == CLAUDE_OPT:
 use_claude = (view.get("reader") == "claude") if view else (S.get("reader_choice") == CLAUDE_OPT)
 
 st.markdown("### FeeGuard 사모펀드 보수 검증 — 웹 시연")
+st.markdown("운용사가 보낸 보수 청구서가 **계약서대로 맞게 계산됐는지** 다시 계산해 보고, 틀린 곳과 그 이유를 찾아 주는 AI 에이전트입니다.")
 if use_claude:
-    st.warning("**합성 자료 시연용**입니다. 실제 계약서나 개인정보를 올리지 마세요. 결과와 질의서는 **초안**이며 이 도구는 아무것도 발송하지 않습니다. "
-               f"계약 판독은 **Claude로 읽기**입니다(실제 Claude API 호출, {CS['model_label']}). LPA는 Claude가 읽고, 부속문서는 규칙과 Claude가 각각 "
-               "읽어 대조합니다. Claude가 준 값은 코드가 원문과 대조합니다. 계산은 코드가 하고, 사람 승인 전에는 계산하지 않습니다.")
+    st.warning("**연습용 가짜(합성) 자료로 돌아가는 시연 화면**입니다. 실제 계약서나 개인정보는 올리지 마세요. 결과와 질의서는 **초안**이며 아무 데도 보내지 않습니다.  \n"
+               f"지금 계약서는 **Claude로 읽기**입니다: AI(Claude, {CS['model_label']})가 계약서를 읽고, 프로그램이 그 내용이 계약서 원문에 정말 "
+               "있는지 한 번 더 맞춰 봅니다. 돈 계산은 AI가 아니라 프로그램이 하고, 사람이 조건을 승인하기 전에는 계산하지 않습니다.")
 else:
-    st.warning("**합성 자료 시연용**입니다. 실제 계약서나 개인정보를 올리지 마세요. 결과와 질의서는 **초안**이며 이 도구는 아무것도 발송하지 않습니다. "
-               "계약 판독은 **규칙 판독**입니다(Claude API를 부르지 않음). 계산은 코드가 하고, 사람 승인 전에는 계산하지 않습니다.")
+    st.warning("**연습용 가짜(합성) 자료로 돌아가는 시연 화면**입니다. 실제 계약서나 개인정보는 올리지 마세요. 결과와 질의서는 **초안**이며 아무 데도 보내지 않습니다.  \n"
+               "계약 판독은 **규칙 판독**입니다(Claude API를 부르지 않음): 미리 만든 규칙으로 계약서를 읽습니다. "
+               "돈 계산은 프로그램이 하고, 사람이 조건을 승인하기 전에는 계산하지 않습니다.")
+
+with st.expander("처음이신가요? — 3단계 사용법과 용어 풀이", expanded=view is None and not S.pending):
+    st.markdown("**사용법**  \n"
+                "1. 아래 **1. 시작**에서 사례 하나를 골라 [새로 시작]을 누릅니다. 처음이라면 '시연 장면'을 위에서부터, 또는 '합성 펀드 16개 전체'에서 F07을 추천합니다.  \n"
+                "2. 프로그램이 계약서에서 읽은 보수 조건표가 나옵니다. 표를 훑어보고 '승인'을 고른 뒤 **[결정 제출]**을 누릅니다.  \n"
+                "3. **3. 결과**의 '한눈에 보기'에서 운용사가 얼마를 더(덜) 청구했는지, 왜 그런지 쉬운 말로 확인합니다. 숫자 표와 계약서 원문은 '자세히' 칸을 열면 보입니다.")
+    st.markdown("**용어 풀이**  \n" + "  \n".join(f"- **{w}**: {m}" for w, m in plain.GLOSSARY))
 
 if S.gone:
     st.info(S.err or core.GONE_MESSAGE)
@@ -221,27 +230,43 @@ if S.err and not S.gone:
 if S.msg:                           # 초록색은 완료일 때만. 자료 대기·보류·중단·반려는 노란색, 그 밖의 안내는 파란색
     box = (st.success if S.msg.startswith("완료") else
            st.warning if S.msg.startswith(("자료 대기", "상태:", "반려")) or "펀드 ID가" in S.msg else st.info)
-    box(show(S.msg))
+    msg = S.msg
+    if msg.startswith("완료"):                     # 엔진의 완료 문구(상태 이름 나열)를 쉬운 말로. 원래 상태 이름은 결과의 '자세히' 칸에 그대로
+        msg = "완료 — 검사가 끝났습니다. 아래 '3. 결과'에서 확인하세요(결과와 질의서는 초안)."
+    box(show(msg))
 if S.pending:
     st.info("실행 중입니다. 끝날 때까지 버튼과 입력칸이 잠깁니다…")
 
 # ------------------------------------------------------------ 1. 입력
-with st.expander("1. 입력 — 준비된 합성 사례 또는 내 문서 올리기", expanded=view is None):
+with st.expander("1. 시작 — 사례를 고르거나 내 문서 올리기", expanded=view is None):
     off = not CS["ok"]                                  # Claude를 쓸 수 없으면 선택 칸 전체가 잠긴다(라디오는 한 항목만 끌 수 없음)
+    st.caption("먼저 계약서를 누가 읽을지 고르세요. **규칙 판독**은 미리 만든 규칙으로 읽습니다(무료·빠름, 익숙한 문장형 계약서만 읽음). "
+               "**Claude로 읽기**는 AI가 직접 읽습니다(처음 보는 표 형식 계약서도 읽음, 실제 AI 호출이라 횟수 제한이 있음).")
     choice = st.radio("읽기 방식", [RULES_OPT, CLAUDE_OPT], key="reader_choice", horizontal=True, disabled=busy or off,
                       format_func=lambda o: f"{o} — 사용 중" if off and o == RULES_OPT else (f"{o} — 꺼짐" if off else o))
     if off:                                             # 잠긴 칸이 회색이라 규칙 판독까지 꺼진 것처럼 보이지 않게 진한 글씨로 한 줄
         st.markdown("지금 읽기 방식: **규칙 판독**(사용 가능, API 호출 없음) · Claude로 읽기만 꺼져 있습니다.")
     if CS["ok"]:
-        st.caption(f"Claude로 읽기: 모델 {CS['model_label']} · 이 방문 남은 실행 {CS['session_left']}/{CS['session_max']}회 · "
-                   f"서버 오늘 남은 실행 {CS['day_runs_left']}/{CS['day_runs_max']}회. 실행 1번에 보통 10~20초 걸리고, 읽는 동안 진행 상황을 보여 줍니다. "
-                   "LPA는 Claude가 읽고, 부속문서는 규칙과 Claude가 각각 읽어 대조합니다. 계산은 승인 뒤 Python이 합니다.")
+        st.caption(f"Claude로 읽기: 모델 {CS['model_label']} · 이 방문에서 남은 횟수 {CS['session_left']}/{CS['session_max']}회 · "
+                   f"서버 전체 오늘 남은 횟수 {CS['day_runs_left']}/{CS['day_runs_max']}회. 한 번에 보통 10~20초 걸리고, 읽는 동안 진행 상황을 보여 줍니다. "
+                   "본계약은 Claude가 읽고, 부속문서(변경계약·사이드레터·통지)는 규칙과 Claude가 각각 읽어 서로 맞춰 봅니다. 계산은 승인 뒤 프로그램이 합니다.")
     else:
         st.caption(show(CS["reason"]))
     reader = "claude" if (choice == CLAUDE_OPT and CS["ok"]) else "rules"
-    t_case, t_up = st.tabs(["준비된 합성 사례", "내 문서 올리기(합성 자료만)"])
+    t_case, t_all, t_up = st.tabs(["시연 장면(추천 순서)", "합성 펀드 16개 전체", "내 문서 올리기(합성 자료만)"])
+    with t_all:
+        st.caption("시험용으로 만든 가짜 펀드 16개입니다. 펀드마다 일부러 심어 둔 실수가 있고(정답을 알고 있음), 프로그램이 그것을 찾아내는지 볼 수 있습니다. "
+                   f"모두 투자자 {core.LP_NAME}, 검토 기간 2026-01-01 ~ 2026-12-31로 실행합니다.")
+        fid = st.selectbox("펀드 고르기", core.FUND_IDS, index=core.FUND_IDS.index("F07"), key="fund_pick", disabled=busy,
+                           format_func=lambda f: f"{f} · {plain.FUNDS[f]['docs']} · 심어 둔 문제: {plain.FUNDS[f]['planted'][:40]}"
+                                                 + ("…" if len(plain.FUNDS[f]['planted']) > 40 else ""))
+        fi = plain.FUNDS[fid]
+        st.markdown(f"**{plain.fund_title(fid)}**  \n- 들어 있는 문서: {fi['docs']}  \n- 일부러 심어 둔 문제: {fi['planted']}  \n"
+                    f"- 예상 결과(규칙 판독 기준): {show(fi['expect'])}")
+        if st.button(f"{fid}로 새로 시작", key="start_fund", disabled=busy):
+            ask("new_case", case=f"fund_{fid}", reader=reader)
     with t_case:
-        st.caption("시연 순서: 장면 1 → 장면 2 → 장면 3. 각 사례는 고정된 투자자·의뢰 기간으로 실행합니다. 누를 때마다 새 작업으로 처음부터 시작합니다.")
+        st.caption("발표 시연 순서: 장면 1 → 장면 2 → 장면 3 → F07 → F13. 각 사례는 정해진 투자자·검토 기간으로 실행하며, 누를 때마다 처음부터 새로 시작합니다.")
         for key in core.CASE_ORDER:
             c = core.CASES[key]
             a, b = st.columns([4, 1])
@@ -251,18 +276,21 @@ with st.expander("1. 입력 — 준비된 합성 사례 또는 내 문서 올리
             if b.button("이 사례로 새로 시작", key=f"start_{key}", disabled=busy):
                 ask("new_case", case=key, reader=reader)
     with t_up:
-        st.caption("실제 계약서나 개인정보는 올리지 마세요. 아래 합성 예시 묶음을 내려받아 압축을 풀고 폴더별로 올려 볼 수 있습니다. "
-                   f"예시의 투자자 이름: {core.LP_NAME} · 의뢰 기간 2026-01-01 ~ 2026-12-31")
-        for which, about in core.EXAMPLES.items():
-            st.download_button(f"예시 내려받기: {about}", core.example_zip(BASE, which), file_name=f"feeguard_example_{which}.zip",
-                               mime="application/zip", key=f"example_{which}", disabled=busy)
+        st.caption("실제 계약서나 개인정보는 올리지 마세요. 합성 펀드 16개 중 하나의 문서 묶음(ZIP)을 내려받아 압축을 풀고, "
+                   "계약 문서·분기 보고서를 각각 올려 볼 수 있습니다. "
+                   f"예시의 투자자 이름: {core.LP_NAME} · 검토 기간 2026-01-01 ~ 2026-12-31")
+        ex = st.selectbox("내려받을 예시 펀드", core.FUND_IDS, index=core.FUND_IDS.index("F07"), key="example_pick", disabled=busy,
+                          format_func=lambda f: (core.EXAMPLES[f] if f in core.EXAMPLES else f"{f} 묶음(계약 문서·분기 보고서) · {plain.FUNDS[f]['docs']}"))
+        st.download_button(f"{ex} 예시 내려받기(ZIP)", core.example_zip(BASE, ex), file_name=f"feeguard_example_{ex}.zip",
+                           mime="application/zip", key="example_dl", disabled=busy)
         if st.button("업로드한 문서로 새 작업", key="new_upload", disabled=busy):
             ask("new_upload", reader=reader)
 
-with st.expander("저장된 실제 호출 결과 — B(2026-12-18), 합성 16개 펀드를 Opus 5.5·Sonnet 5.5로 한 번씩 실행한 기록"):
+with st.expander("저장된 실제 호출 결과 — Claude가 합성 펀드 16개 계약서를 실제로 읽어 본 성적표(2026-12-18, Opus 5.5·Sonnet 5.5 각 1회)"):
     SL = core.saved_live()
-    st.caption("저장된 실제 호출 결과입니다(이 화면에서 새로 호출한 결과가 아님). 조건 승인은 스크립트 승인자(평가 모드)이며 사람의 승인이 아닙니다. "
-               "합성 사례 결과이며 실제 계약서 정확도·손실·업무시간 절감을 뜻하지 않습니다. 비용은 단가로 낸 추정값입니다.")
+    st.caption("미리 저장된 실제 호출 결과입니다(지금 이 화면에서 새로 호출한 결과가 아님). AI가 읽은 값이 정답과 몇 개 맞았는지, 틀렸을 때 잘못 끝내지 않고 "
+               "멈췄는지를 보여 줍니다. 이때 조건 승인은 사람이 아니라 시험용 스크립트가 했습니다. 가짜(합성) 자료 기준이라 실제 계약서에서의 정확도나 "
+               "절약되는 시간을 뜻하지는 않습니다. 비용은 단가로 계산한 추정값입니다.")
     st.markdown(SL["metrics_md"].replace("~", "\\~") or "기록 파일을 찾지 못했습니다.")
     st.markdown("**F13 장면(Opus 5.5)**  \n" + SL["f13_md"].replace("~", "\\~"))
     s1, s2 = st.tabs(["F13 내부 검토 메모(한국어)", "F13 운용사 질의서 초안(영문, 발송 안 함)"])
@@ -280,23 +308,28 @@ if view is None:
 # ------------------------------------------------------------ 2단: 왼쪽 작업 로그 / 오른쪽 단계별 화면
 left, right = st.columns([2, 3], gap="large")
 with left:
-    st.markdown("#### 작업 로그")
-    st.caption("단계가 끝난 뒤 한 번에 표시합니다(실시간 중계 아님). 지난 검사의 기록도 그대로 남깁니다.")
+    st.markdown("#### 에이전트가 한 일(작업 기록)")
+    st.caption("에이전트가 어떤 순서로 무엇을 했는지 보여 줍니다: 계획 → 자료 읽기 → 계약 조건 뽑기 → 원문과 맞춰 보기 → 사람 승인 → 계산 → "
+               "청구액과 비교 → 원인 찾기 → 보고서 작성. ✅ 확인됨 · ⚠️ 차이·주의 · ⛔ 멈춤. 단계가 끝난 뒤 한 번에 표시하며, 지난 검사 기록도 남겨 둡니다.")
     lv = {"✓": "✅", "✗": "⛔", "!": "⚠️"}
     for e in view.get("events") or []:
-        st.markdown(f"{lv.get(e.get('level'), '•')} `{e.get('t')}` **{e.get('stage')}** · {e.get('tool')}  \n{show(e.get('msg'))}")
+        st.markdown(f"{lv.get(e.get('level'), '•')} `{e.get('t')}` **{plain.stage_ko(e.get('stage'))}** "
+                    f"· {e.get('tool')}  \n{show(e.get('msg'))}")     # 올린 문서 글자가 섞일 수 있어 HTML은 쓰지 않는다
 
 with right:
     st.markdown(f"#### {view['case_title']}")
     if view.get("case_about"):
         st.caption(view["case_about"])
-    st.markdown(f"상태: **{view['status_label']}**")
     if view.get("period"):
         st.caption(show(f"펀드 {view.get('fund_id') or '(계약서에서 읽는 중)'} · 투자자 {view.get('investor')} · "
-                        f"의뢰 기간 {view['period'][0]} ~ {view['period'][1]}"))
+                        f"검토 기간 {view['period'][0]} ~ {view['period'][1]}"))
     ex = view.get("explain")
+    if view.get("has_run"):                             # 지금 상태를 쉬운 말 한 줄로(자세한 판정은 아래 펼침 칸)
+        color, line = plain.status_line(view)
+        getattr(st, color)(line)
     if ex:
-        with st.container(border=True):
+        with st.expander(f"자세히: 상태 표시와 판단 근거 — 상태: {view['status_label']}"):
+            st.markdown(f"상태: **{view['status_label']}**")
             st.markdown("**적용한 근거**  \n" + "  \n".join(f"- {show(b)}" for b in ex["basis"]))
             st.markdown(f"**판정 이유**  \n{show(ex['reason'])}")
             st.markdown(f"**다음에 필요한 조치**  \n{show(ex['next'])}")
@@ -321,10 +354,13 @@ with right:
     # ---------------------------------------------------- 2. 승인
     p = view.get("pending")
     if view["status"] == "awaiting_approval" and p and not view.get("fund_changed"):
-        st.markdown("#### 2. 승인 — 조건표와 근거 원문")
+        st.markdown("#### 2. 사람 확인(승인) — 프로그램이 계약서에서 읽은 보수 조건")
+        st.caption("표의 한 줄이 조건 하나입니다. '값'이 오른쪽 '원문 인용'(계약서 문장 그대로)과 맞는지 보고, 맞으면 아래에서 '승인'을 고른 뒤 "
+                   "[결정 제출]을 누르세요. 표가 넓으면 옆으로 밀어 볼 수 있습니다. 빨간 '판단 보류'가 있으면 프로그램이 스스로 정하지 못한 부분이라 "
+                   "근거를 적거나 '보류'를 골라 운용사에 자료를 요청합니다.")
         sc = p.get("review_scope") or {}
         if sc.get("label"):
-            st.caption(show(sc["label"]))
+            st.caption(show("검토 범위: " + sc["label"]))
         rows = []
         for f, entries in (p.get("timeline") or {}).items():
             for e in entries:
@@ -386,16 +422,17 @@ with right:
                     # 같은 번호의 메모는 ' / '로 이어 한 번에 넘긴다(번호가 하나뿐이면 지금까지와 같은 값)
                     n_ = st.text_input(f"판단 보류 해소 근거 — {i['message'][:60]}…", key=f"note_{k_i}_{i['id']}", disabled=busy)
                     notes[i["id"]] = " / ".join(x for x in (notes.get(i["id"], ""), n_) if x.strip())
-            st.markdown("**조건 값 수정(선택)** — 원문과 다른 값으로 바꾸려면 사유와 확인이 필요합니다.")
-            fields = ["(수정 안 함)"] + list(FIELD_KO)
-            ef = st.selectbox("수정할 조건", fields, format_func=lambda f: FIELD_KO.get(f, f), disabled=busy)
-            c1, c2 = st.columns(2)
-            ev_ = c1.text_input("새 값(예: 1.75%, 365, 투자잔액 기준)", disabled=busy)
-            efrom = c2.text_input("적용 시작일(선택, YYYY-MM-DD)", disabled=busy)
-            ereason = st.text_input("수정 사유(근거)", disabled=busy)
-            econf = st.checkbox("원문 근거의 값과 다르게 바꾸는 것을 확인함", disabled=busy)
-            qs = st.text_area("보류 시 운용사에 물을 질문(한 줄에 하나)", disabled=busy)
-            comment = st.text_input("메모(보류·반려 사유)", disabled=busy)
+            with st.expander("선택 사항: 조건 값 고치기 · 보류할 때 물을 질문 · 메모 (보통은 비워 두고 [결정 제출]만 누르면 됩니다)"):
+                st.markdown("**조건 값 수정(선택)** — 원문과 다른 값으로 바꾸려면 사유와 확인이 필요합니다.")
+                fields = ["(수정 안 함)"] + list(FIELD_KO)
+                ef = st.selectbox("수정할 조건", fields, format_func=lambda f: FIELD_KO.get(f, f), disabled=busy)
+                c1, c2 = st.columns(2)
+                ev_ = c1.text_input("새 값(예: 1.75%, 365, 투자잔액 기준)", disabled=busy)
+                efrom = c2.text_input("적용 시작일(선택, YYYY-MM-DD)", disabled=busy)
+                ereason = st.text_input("수정 사유(근거)", disabled=busy)
+                econf = st.checkbox("원문 근거의 값과 다르게 바꾸는 것을 확인함", disabled=busy)
+                qs = st.text_area("보류 시 운용사에 물을 질문(한 줄에 하나)", disabled=busy)
+                comment = st.text_input("메모(보류·반려 사유)", disabled=busy)
             ok = st.form_submit_button("결정 제출", disabled=busy)
         if ok:
             k = {"승인": "approve", "반려": "reject"}.get(kind, "hold")
@@ -413,41 +450,50 @@ with right:
 
     # ---------------------------------------------------- 3. 결과
     if view.get("quarters"):
-        st.markdown("#### 3. 결과 — 분기별 청구액·재계산액·차이")
-        st.info(f"**{core.DONE_LABEL}** — 조건표만 사람이 승인했고, 이 결과를 확정하는 결과 발행 승인은 하지 않았습니다. 질의서는 발송하지 않는 초안입니다.")
+        st.markdown("#### 3. 결과 — 운용사가 청구한 돈 vs 계약서대로 다시 계산한 돈")
         sm = view.get("summary") or {}
-        # 큰 숫자 칸(metric)은 화면이 좁으면 금액이 잘려 글자 줄로 보여 준다
-        st.markdown(f"검사한 분기 **{sm.get('n_quarters_checked')}개** · 확인 필요 **{sm.get('n_issues')}건** · "
-                    f"순 관리보수 청구 차이(기간 누계) **{money(sm.get('net_fee_overbilled_total'))}**")
-        st.caption("청구 차이는 청구액 − 재계산액(재계산 기준액 차이)이며 손실액이 아닙니다. 합성 사례 결과입니다.")
+        with st.container(border=True):
+            st.markdown("**한눈에 보기**  \n" + "  \n".join(f"- {show(x)}" for x in plain.summary_lines(view)))
+        st.markdown("**분기별로 보기**")
         for q in view["quarters"]:
-            st.markdown(f"**{q['period']}** " + ("— 확인 필요" if q["flag"] or q["integrity"] else "— 재계산과 일치"))
-            st.dataframe([{"항목": r["label"], "청구액": money(r["billed"]), "재계산액": money(r["expected"]), "차이": money(r["diff"]),
-                           "확인 필요": "예" if r["flag"] else ""} for r in q["rows"]], hide_index=True, width="stretch")
-            dl = core.diagnosis_lines(q)
-            if dl:
-                st.caption("  \n".join(show(x) for x in dl))
-            el = core.evidence_lines(q)                    # C: 그 분기 계산에 적용된 조항(원문 그대로)
-            if el:
-                st.caption("  \n".join(show(x) for x in el))
-            for x in q["integrity"]:
-                st.caption("보고서 산식 점검: " + show(x))
+            st.markdown(show(plain.quarter_line(q)))
+            with st.expander(f"{q['period']} 숫자 표와 계약서 근거 자세히"):
+                st.dataframe([{"항목": r["label"], "운용사 청구액": money(r["billed"]), "계약서대로 계산": money(r["expected"]),
+                               "차이(청구−계산)": money(r["diff"]), "확인 필요": "예" if r["flag"] else ""} for r in q["rows"]],
+                             hide_index=True, width="stretch")
+                dl = core.diagnosis_lines(q)
+                if dl:
+                    st.caption("  \n".join(show(x) for x in dl))
+                el = core.evidence_lines(q)                # C: 그 분기 계산에 적용된 조항(원문 그대로)
+                if el:
+                    st.caption("  \n".join(show(x) for x in el))
+                for x in q["integrity"]:
+                    st.caption("보고서 안의 숫자끼리 점검: " + show(x))
         for c in view.get("carries") or []:                # 분배가 있을 때만(성과보수)
-            st.markdown(f"**성과보수(분배일 {c['date']})** " + ("— 확인 필요" if c["flag"] or c["history_flag"] else "— 재계산과 일치") +
-                        f"  \n운용사 성과보수 청구 {money(c['billed'])} · 재계산 {money(c['expected'])} · 차이 **{money(c['diff'])}**")
-            dl = core.diagnosis_lines(c)
-            if dl:
-                st.caption("  \n".join(show(x) for x in dl))
-            if c["evidence"]:
-                st.caption("  \n".join(show(x) for x in c["evidence"]))
-            if c["history_flag"]:
-                st.caption("과거 분배 이력이 모델과 다릅니다(별도 확인 항목).")
-        jb = sm.get("judgment_basis") or {}
-        if jb:
-            st.markdown("**판단 출처**: " + " · ".join(f"{k} {v}건" for k, v in jb.items()))
+            st.markdown(show(plain.carry_line(c)))
+            with st.expander(f"성과보수(분배일 {c['date']}) 숫자와 계약서 근거 자세히"):
+                st.markdown(f"운용사 성과보수 청구 {money(c['billed'])} · 계약서대로 계산 {money(c['expected'])} · 차이 **{money(c['diff'])}**")
+                dl = core.diagnosis_lines(c)
+                if dl:
+                    st.caption("  \n".join(show(x) for x in dl))
+                if c["evidence"]:
+                    st.caption("  \n".join(show(x) for x in c["evidence"]))
+                if c["history_flag"]:
+                    st.caption("과거 분배 이력이 모델과 다릅니다(별도 확인 항목).")
+        with st.expander("자세히: 집계 숫자와 상태 표시"):
+            # 큰 숫자 칸(metric)은 화면이 좁으면 금액이 잘려 글자 줄로 보여 준다
+            st.markdown(f"검사한 분기 **{sm.get('n_quarters_checked')}개** · 확인 필요 **{sm.get('n_issues')}건** · "
+                        f"순 관리보수 청구 차이(기간 누계) **{money(sm.get('net_fee_overbilled_total'))}**")
+            st.caption("청구 차이는 청구액 − 재계산액(재계산 기준액 차이)이며 손실액이 아닙니다. 합성 사례 결과입니다.")
+            st.markdown(f"상태 표시: **{core.DONE_LABEL}** — 사람은 계약 조건표만 승인했고, 이 결과 자체를 내부적으로 확정하는 승인(결과 발행 승인)은 "
+                        "하지 않았다는 뜻입니다. 질의서는 발송하지 않는 초안입니다.")
+            jb = sm.get("judgment_basis") or {}
+            if jb:
+                st.markdown("**판단 출처**(사람·프로그램이 무엇을 근거로 판단했는지 건수): " + " · ".join(f"{k} {v}건" for k, v in jb.items()))
+        st.markdown("**에이전트가 만든 문서**")
         t1, t2 = st.tabs(["내부 검토 메모(한국어)", "운용사 질의서 초안(영문, 발송 안 함)"])
         with t1:
-            st.markdown(show(view.get("review_md")))
+            st.markdown(_smaller_headings(show(view.get("review_md"))))     # 메모 제목이 페이지 제목보다 커지지 않게(화면에서만)
             st.download_button("내부 메모 내려받기", view.get("review_md") or "", file_name="review.md", disabled=busy)
         with t2:
             st.code(view.get("letter_md") or "", language=None, wrap_lines=True)

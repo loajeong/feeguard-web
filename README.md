@@ -10,7 +10,7 @@
 - Claude로 읽기에서도 계산은 코드가 하고, Claude는 계약서를 읽기만 합니다. Claude가 준 값은 코드가 원문과 대조하고, 조건 승인은 화면의 사람이 합니다.
 - 실행: `pip install -r webapp/requirements.txt` 후 `streamlit run webapp/app.py` (Python 3.11)
 - 구성: `feeguard/`(계산·판독·승인 엔진), `webapp/core.py`(방문자 분리·실행 관리), `webapp/app.py`(화면), `webapp/display.py`(표시 형식),
-  `webapp/claude_read.py`(키 읽기·Claude 호출 상한), `docs/verification/b_live/live/`(저장된 실제 호출 결과 일부, 화면의 펼침 칸)
+  `webapp/claude_read.py`(키 읽기·Claude 호출 상한), `webapp/plain.py`(쉬운 말 안내), `docs/verification/b_live/live/`(저장된 실제 호출 결과 일부, 화면의 펼침 칸)
 - 방문자마다 임시 폴더에 작업 공간을 따로 만들고, 오래 쉰 공간은 지웁니다. 서버가 다시 시작되면 결과가 사라질 수 있으니 필요한 결과는 내려받아 두세요.
 
 Copyright (c) 2026 loajeong. All rights reserved. 이 저장소에는 오픈소스 라이선스를 부여하지 않습니다.
